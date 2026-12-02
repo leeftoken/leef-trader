@@ -77,6 +77,7 @@ import { waxResourceBlock } from "@/lib/wallet/chain";
 import { arbFloorViolation, memoMinOutSum } from "@/lib/wallet/policy";
 import { assetDelta, matchesExactDebit, reconcileTransfersLater, waitForTransaction } from "@/lib/wallet/reconcile";
 import { assessUnknownExecution } from "@/lib/wallet/recovery";
+import { autoClearExpiredAbsent, expiryWindowClosed } from "@/lib/wallet/expiry-recovery";
 import { signAndPushArb, signAndPushSwap } from "@/lib/wallet/sign";
 import {
   abortSigning,
@@ -703,6 +704,21 @@ export function resumeBotAfterVerifiedSettlement(account: string): boolean {
 const unknownRecoveryInFlight = new Set<string>();
 
 /**
+ * A dropped/expired broadcast has no fill to reconcile: once its real expiry
+ * (+ indexer buffer) has passed and independent indexers confirm it absent,
+ * release the lock and let the bot carry on by itself. Read-only.
+ */
+export async function clearExpiredAbsentAndResume(txid: string, account: string): Promise<boolean> {
+  const result = await autoClearExpiredAbsent(txid);
+  if (!result.cleared) return false;
+  const resumed = resumeBotAfterVerifiedSettlement(account);
+  useBot.getState().setLastReason(
+    `Transaction ${txid.slice(0, 10)}… expired without ever landing on-chain (absent on ${result.hosts.join(", ")}). Live capital lock cleared automatically; no fill was booked.${resumed ? " The previous bot session has resumed." : ""}`,
+  );
+  return true;
+}
+
+/**
  * Automatically finish a broadcast-unknown bot execution once history
  * indexers expose its exact transfer trace. This is read-only: it never
  * resubmits the swap. The lock is cleared only after the unique journal row,
@@ -730,6 +746,8 @@ function pollUnknown(txid: string, context: UnknownRecoveryContext): void {
       }
 
       if (rec.status !== "confirmed" || rec.transfers.length === 0) {
+        if (expiryWindowClosed() && (await clearExpiredAbsentAndResume(txid, context.account))) return;
+        if (pendingTxid() !== txid) return;
         markUnknown(txid);
         useBot.getState().setLastReason(
           `Transaction ${txid.slice(0, 10)}… is awaiting indexed transfer evidence. Automatic read-only recovery will retry; live capital remains locked.`,
@@ -968,8 +986,15 @@ export function resumeUnknownTradeRecovery(snap: LeefSnapshot, account: string):
     quote: intent?.quote || bot.quote || "WAX",
     strategy: intent?.strategy as typeof bot.strategy | undefined ?? bot.strategy,
   };
-  void ensureUnknownExecutionJournal(txid, intent)
+  const proceed = expiryWindowClosed()
+    ? clearExpiredAbsentAndResume(txid, account).then((cleared) => !cleared)
+    : Promise.resolve(true);
+  void proceed
+    .then((go) =>
+      go && pendingTxid() === txid ? ensureUnknownExecutionJournal(txid, intent) : null,
+    )
     .then((journalReady) => {
+      if (journalReady === null) return;
       if (!journalReady) {
         bot.setLastReason(
           `Recovery for ${txid.slice(0, 10)}… is paused because no unique live execution record or valid persisted trade intent exists. Capital remains locked for review.`,

@@ -27,7 +27,8 @@ import {
   type TransferActionData,
 } from "./antelope";
 import { BroadcastTimeoutError, fetchBalances, getChainInfo, pushSigned } from "./chain";
-import { markBroadcast, markInterruptedSigning, markUnknown } from "./trade-cycle";
+import { markBroadcast, markInterruptedSigning, markUnknown, noteTxExpiry } from "./trade-cycle";
+import { parseChainTimeMs, SESSION_KEY_EXPIRE_SECONDS } from "./tx-expiry";
 import {
   ALCOR_SWAP_CONTRACT,
   arbFloorViolation,
@@ -353,6 +354,13 @@ async function dispatchActions(opts: {
     const response = (
       result as { response?: { transaction_id?: string; processed?: { id?: string } } }
     ).response;
+    if (opts.capitalManaged) {
+      // Wallet SDKs resolve the transaction they signed, including its expiration.
+      const expiresAt = parseChainTimeMs(
+        (result as { resolved?: { transaction?: { expiration?: unknown } } }).resolved?.transaction?.expiration,
+      );
+      if (expiresAt) noteTxExpiry(expiresAt);
+    }
     const txid = response?.transaction_id ?? response?.processed?.id;
     if (!txid) {
       if (opts.capitalManaged) markInterruptedSigning();
@@ -373,7 +381,10 @@ async function dispatchActions(opts: {
   assertSigningPermission(opts.permission);
 
   const rawInfo = (await getChainInfo()) as ChainInfo;
-  const header = transactionHeaderFromInfo(rawInfo, 90);
+  const header = transactionHeaderFromInfo(rawInfo, SESSION_KEY_EXPIRE_SECONDS);
+  // Remember the REAL expiration so a dropped broadcast can be auto-cleared
+  // minutes (not an hour) later, once the tx can provably no longer land.
+  if (opts.capitalManaged) noteTxExpiry(header.expiration * 1000);
   if (typeof rawInfo.chain_id !== "string" || rawInfo.chain_id.length !== 64) {
     throw new Error("Chain info did not include a valid chain_id");
   }

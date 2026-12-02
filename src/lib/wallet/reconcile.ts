@@ -18,7 +18,7 @@ import { fetchJson } from "@/lib/fetchJson";
 import { getTransactionStatus } from "./chain";
 import { historyPool } from "@/lib/wax/provider-pool";
 import { parseAsset } from "./tokens";
-import { MAX_TX_LIFETIME_MS, MIN_ABSENCE_WITNESSES, TX_ABSENCE_SAFETY_MARGIN_MS } from "./tx-expiry";
+import { CLOCK_TOLERANCE_MS, MIN_ABSENCE_WITNESSES } from "./tx-expiry";
 
 export type TxTransfer = {
   contract: string;
@@ -371,33 +371,26 @@ export type AbsenceVerdict =
   | { status: "present"; txid: string }
   | { status: "unverified"; txid: string; reason: string };
 
-/** Earliest chain time at which a lock stamped at `sinceMs` can be judged. */
-export function absenceEligibleAtMs(sinceMs: number): number {
-  return sinceMs + MAX_TX_LIFETIME_MS + TX_ABSENCE_SAFETY_MARGIN_MS;
-}
-
 /**
- * Pure verdict. "absent" requires ALL of:
+ * Pure verdict. `eligibleAtMs` is the lock's real tx expiry + indexer buffer
+ * (see absenceEligibleAtMs in tx-expiry.ts). "absent" requires ALL of:
  *  - no host reports the tx (any "present" -> normal reconciliation applies);
+ *  - now is past eligibleAtMs (the tx can no longer be included);
  *  - at least MIN_ABSENCE_WITNESSES distinct hosts return a clean not-found;
- *  - every counted witness has indexed chain time past
- *    since + max tx lifetime + safety margin (so the tx can no longer land,
- *    and anything that did land is far behind LIB and would be indexed);
- *  - the browser clock agrees with chain time (otherwise `since` is not
- *    comparable with the indexers' chain time).
+ *  - every counted witness has indexed chain time past eligibleAtMs;
+ *  - the device clock agrees with chain time.
  */
 export function absenceVerdict(
   txid: string,
-  sinceMs: number,
+  eligibleAtMs: number,
   nowMs: number,
   observations: AbsenceObservation[],
 ): AbsenceVerdict {
-  if (!Number.isFinite(sinceMs) || sinceMs <= 0) {
-    return { status: "unverified", txid, reason: "The lock has no valid start time, so expiry cannot be proven." };
+  if (!Number.isFinite(eligibleAtMs) || eligibleAtMs <= 0) {
+    return { status: "unverified", txid, reason: "The lock has no valid expiry time, so expiry cannot be proven." };
   }
   if (observations.some((o) => o.result === "present")) return { status: "present", txid };
 
-  const eligibleAtMs = absenceEligibleAtMs(sinceMs);
   if (nowMs < eligibleAtMs) return { status: "too_early", txid, eligibleAtMs };
 
   const witnesses = new Map<string, HyperionAbsence>();
@@ -414,11 +407,11 @@ export function absenceVerdict(
     };
   }
   const indexedThroughMs = Math.min(...[...witnesses.values()].map((w) => w.indexedThroughMs));
-  if (Math.abs(nowMs - indexedThroughMs) > TX_ABSENCE_SAFETY_MARGIN_MS) {
+  if (Math.abs(nowMs - indexedThroughMs) > CLOCK_TOLERANCE_MS) {
     return {
       status: "unverified",
       txid,
-      reason: "Your device clock and the chain/indexer time disagree by more than 15 minutes, so the expiry window cannot be trusted.",
+      reason: "Your device clock and the chain/indexer time disagree by more than 10 minutes, so the expiry window cannot be trusted.",
     };
   }
   return { status: "absent", txid, hosts: [...witnesses.keys()], indexedThroughMs, eligibleAtMs };
@@ -430,7 +423,7 @@ export function absenceVerdict(
  */
 export async function verifyTransactionAbsence(
   txid: string,
-  sinceMs: number,
+  eligibleAtMs: number,
   opts?: { maxHosts?: number; now?: () => number },
 ): Promise<AbsenceVerdict> {
   const hosts = historyPool
@@ -465,5 +458,5 @@ export async function verifyTransactionAbsence(
       }
     }),
   );
-  return absenceVerdict(txid, sinceMs, (opts?.now ?? Date.now)(), observations);
+  return absenceVerdict(txid, eligibleAtMs, (opts?.now ?? Date.now)(), observations);
 }

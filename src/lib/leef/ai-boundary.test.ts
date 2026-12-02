@@ -13,6 +13,13 @@
  * only PROPOSE: they are forbidden from importing sign/secret/session, the
  * TYPESAFE_API_KEY never appears in src/, and the browser never references
  * api.typesafe.ai directly.
+ *
+ * AMENDED (Jev optimization): two more PURE modules sit at the same seam —
+ * jev-cache.ts (verdict cache + the accept/reject/fail-open policy) and
+ * jev-toxicity.ts (a cached, fail-open read of the token screen). They may be
+ * imported by use-bot-loop.ts only, cannot sign or touch secrets, and the
+ * token screen is reached from the trade path through jev-toxicity.ts and
+ * nothing else.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -73,7 +80,13 @@ describe("AI execution boundary", () => {
   });
 
   it("the Jev proposal modules cannot sign, touch secrets, or reach the trade path", () => {
-    for (const f of ["./jev-client.ts", "./ai-executor.ts", "../../../api/jev.ts"]) {
+    for (const f of [
+      "./jev-client.ts",
+      "./ai-executor.ts",
+      "./jev-cache.ts",
+      "./jev-toxicity.ts",
+      "../../../api/jev.ts",
+    ]) {
       const src = read(f);
       expect(src.includes("lib/wallet"), `${f}`).toBe(false);
       expect(src.includes("signAndPush"), `${f}`).toBe(false);
@@ -94,10 +107,26 @@ describe("AI execution boundary", () => {
     expect(route.includes("JSON.stringify({ state: b.state, questions: b.questions })")).toBe(true);
   });
 
-  it("use-bot-loop is the ONLY trade-path module allowed at the Jev seam, and only via ai-executor/jev-client", () => {
+  it("the cache and token-screen seam modules hold no keys and never reach a provider directly", () => {
+    for (const f of ["./jev-cache.ts", "./jev-toxicity.ts"]) {
+      const src = read(f);
+      expect(src.includes("TYPESAFE_API_KEY"), `${f}`).toBe(false);
+      expect(src.includes("typesafe.ai"), `${f}`).toBe(false);
+      expect(src.includes("ai-analyst"), `${f}`).toBe(false);
+    }
+    // jev-cache is pure (no I/O at all); jev-toxicity reaches the network only via token-risk.ts
+    expect(/\bfetch\(/.test(read("./jev-cache.ts"))).toBe(false);
+    expect(/\bfetch\(/.test(read("./jev-toxicity.ts"))).toBe(false);
+  });
+
+  it("use-bot-loop is the ONLY trade-path module allowed at the Jev seam, and only via the sanctioned modules", () => {
     for (const f of TRADE_PATH) {
       const src = read(f);
-      const seam = src.includes("ai-executor") || src.includes("jev-client");
+      const seam =
+        src.includes("ai-executor") ||
+        src.includes("jev-client") ||
+        src.includes("jev-cache") ||
+        src.includes("jev-toxicity");
       if (f.endsWith("use-bot-loop.ts")) {
         expect(seam, "the Jev seam belongs in use-bot-loop").toBe(true);
       } else {

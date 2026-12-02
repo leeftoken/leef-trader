@@ -90,50 +90,52 @@ while a review is in flight.
 - Health check (`GET /api/health`) validates the PPQ key without spending a
   model call — the desk pings it on open.
 
-## Jev token screen (advisory, server-side)
+## Jev token screen (advisory UI, cached bot-path veto)
 
 `POST /api/token-risk` (Vercel function `api/token-risk.ts`) asks TypeSafe's Jev model two
 Noul questions per token — *likely copycat/impersonation of a well-known WAX token?* and
-*likely scam/honeypot/rug pattern?* — in one batched request, 3 s timeout, 6 h in-memory cache.
+*likely scam/honeypot/rug pattern?* — in one batched request, 3.5 s deadline, 6 h in-memory cache.
 The swap desk shows a caution (≥ 0.5) or warning (≥ 0.7) notice for the pair's tokens.
 
-- Key: server env `TYPESAFE_API_KEY` only (see `.env.example`; never `VITE_`-prefixed, never sent to the browser).
-- Advisory only: the notice never disables, sizes or alters a trade; it is not imported by the trade
-  path (enforced in `ai-boundary.test.ts`). Unconfigured/down/timeout → `{ available: false }` → no notice.
-- Known tokens (WAX, LEEF, wrapped stables, TLM, …) are never sent or flagged.
+- Provider path: the shared Signer Jev gateway (`/api/judge`, the same path as `/api/jev`), so it works
+  wherever Jev works. Only if the gateway fails and a legacy server env var `TYPESAFE_API_KEY` exists
+  (see `.env.example`; never `VITE_`-prefixed, never sent to the browser) is the TypeSafe API called
+  directly.
+- The swap-desk notice never disables, sizes or alters a trade. The trade path never imports the screen
+  client; the Jev CONTROL seam reads it only through `jev-toxicity.ts`, a cached, fail-open read
+  (enforced in `ai-boundary.test.ts`). Unconfigured/down/timeout → `{ available: false }` → nothing
+  cached, nothing blocked. Only an explicit cached score ≥ 0.7 can veto a candidate in CONTROL.
+- Known tokens (WAX, LEEF, SAT on `sattoken1111`, wrapped stables, TLM, …) are never sent or flagged.
 
 ## Jev execution seam (CONTROL)
 
-Separate from the analyst gateway: `POST /api/jev` asks TypeSafe Jev for
-typed judgments that `ai-executor.ts` turns into a proposal. Noul values are
-direct probabilities of “yes” and are applied as explicit safety gates:
-`riskStress` must be ≤ 0.5 and `riskExecute` must be ≥ 0.5. Choice confidence
-is passed through unchanged; proposal confidence is the action Choice only.
-The buy/swap size bucket is a bounded sizing preference and does not lower
-authorization confidence. The proposal is bound to a versioned fingerprint of
-the exact candidate (strategy, contract-aware pair, input amount, USD notional,
-expected output/edge, impact, pool liquidity, pools, hops and route).
-Default is **OFF** (zero Jev calls).
+Separate from the analyst gateway: `POST /api/jev` asks TypeSafe Jev for typed judgments that
+`ai-executor.ts` turns into a proposal. The full contract — questions, thresholds, size caps, the
+preset-linked confidence floor, the 2.5 s wait budget and the fail-open rule — is in
+[AI-CONTROL](./AI-CONTROL.md); in short:
 
-- **SUGGEST** — Jev runs on the existing background/non-blocking cadence;
-  proposals surface on the AI desk and do not gate execution.
-- **CONTROL** — the bot starts a request for the exact deterministic candidate
-  at the beginning of the cycle and awaits that same response at the execution
-  gate. Buy/swap proposals may use only a supplied size bucket that caps the
-  engine candidate. Atomic arb proposals are accept/reject only and cannot be
-  resized or rerouted. Every accepted candidate still runs the unchanged
-  gauntlet (USD bounds, learned ceiling where applicable, exact-quote gate,
-  governor, resource preflight, policy firewall, simulation, sign/reconcile).
-  Enabling CONTROL requires an explicit confirm dialog. The store refuses
-  `setAiControl("control")` without `confirmed`.
-- The CONTROL confirm dialog discloses that balances, open position
-  size/USD, strategy, and top pool stats go to TypeSafe. No keys.
-- Jev cannot suppress a protective engine exit. Fail-closed: any non-OK
-  `/api/jev` response is treated as unavailable.
+- Jev answers up to four typed questions about **one** engine candidate: `trade_decision` (Noul,
+  required), `toxicity` (Noul), `regime_fit` (Noul) and `size_bucket` (Choice: quarter / half / full,
+  buy and swap only). Noul values are direct probabilities of "yes". The proposal is bound to a versioned
+  fingerprint of the exact candidate (strategy, contract-aware pair, input amount, USD notional,
+  expected output/edge, impact, pool liquidity, pools, hops and route).
+- Default is **OFF** (zero Jev calls).
+- **SUGGEST** — Jev runs on the existing background/non-blocking cadence; proposals surface on the AI
+  desk, warm the verdict cache, and do not gate execution.
+- **CONTROL** — the bot starts a request for the exact deterministic candidate at the beginning of the
+  cycle and waits for it at the execution gate for at most 2.5 s. An explicit NO, a sub-floor answer, a
+  toxicity or regime veto, or a cached high-risk token flag pauses the candidate. A usable YES (live or a
+  recent cached one for the same trade) proceeds with the size cap applied. A timeout, error, malformed or
+  stale answer **fails open** to the engine's own verdict — Jev can only remove or shrink a candidate,
+  never enlarge one. Every candidate that proceeds still runs the unchanged gauntlet (USD bounds, learned
+  ceiling, exact-quote gate, governor, resource preflight, policy firewall, simulation, sign/reconcile).
+  Enabling CONTROL requires an explicit confirm dialog; the store refuses `setAiControl("control")`
+  without `confirmed`.
+- The CONTROL confirm dialog discloses that balances, open position size/USD, strategy, and pool stats go
+  to TypeSafe. No keys.
+- Jev cannot suppress a protective engine exit.
 
-CONTROL is session-only and is deliberately excluded from
-`leef-terminal-sync`; a full browser reload resets Jev to OFF and requires
-the explicit confirmation again. The store migration also resets any older
-persisted CONTROL value to OFF. `/api/jev` is rate-limited per IP per warm instance;
-set `TRADER_API_TOKEN` to require a bearer (the public web app currently
-calls it without one).
+CONTROL is session-only and is deliberately excluded from `leef-terminal-sync`; a full browser reload
+resets Jev to OFF and requires the explicit confirmation again. The store migration also resets any older
+persisted CONTROL value to OFF. `/api/jev` is rate-limited per IP per warm instance; set `TRADER_API_TOKEN`
+to require a bearer (the public web app currently calls it without one).

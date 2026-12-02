@@ -49,17 +49,23 @@ import {
 import { classifyRegime, dangerScore } from "@/lib/leef/regime";
 import { maybeAutoReview } from "@/lib/leef/ai-review";
 import {
-  AI_EXEC_CONFIDENCE_MIN,
   buildAiCandidateKey,
-  AI_PROPOSAL_MAX_AGE_MS,
   aiSummaryOf,
   buildAiQuestions,
+  jevConfidenceFloor,
   parseAiProposal,
-  isAiProposalFresh,
+  sizeFractionOf,
   type AiCandidateKind,
   type AiCandidateSummary,
   type AiProposal,
 } from "@/lib/leef/ai-executor";
+import {
+  JEV_WAIT_BUDGET_MS,
+  awaitWithin,
+  jevCache,
+  resolveJevControl,
+} from "@/lib/leef/jev-cache";
+import { cachedTokenRisk, candidateScreenTokens, prefetchTokenRisk } from "@/lib/leef/jev-toxicity";
 import { askJev, askJevDetailed } from "@/lib/leef/jev-client";
 import { refreshExecutionState } from "@/lib/market/execution-state";
 import { swapFlow } from "@/lib/market/swap-flow";
@@ -145,7 +151,13 @@ function maybeKickAiPoll(
   if (aiPollInFlight || now - aiLastPollAt < AI_POLL_MS) return;
   aiPollInFlight = true;
   aiLastPollAt = now;
-  const summary = aiSummaryOf(snap, b, balances, candidateKind, candidateKey, candidateDetails);
+  // Cached token screen only: SUGGEST never waits on it. The prefetch warms
+  // the cache for the next poll (and for CONTROL).
+  const screenTokens = candidateScreenTokens({ kind: candidateKind, key: candidateKey, ...candidateDetails });
+  void prefetchTokenRisk(screenTokens);
+  const summary = aiSummaryOf(snap, b, balances, candidateKind, candidateKey, candidateDetails, {
+    tokenRisk: cachedTokenRisk(screenTokens),
+  });
   const requestedAt = Date.now();
   void (async () => {
     try {
@@ -153,6 +165,7 @@ function maybeKickAiPoll(
       const receivedAt = Date.now();
       const proposal = res
         ? parseAiProposal(res.answers, {
+            confidenceFloor: summary.riskLimits.jevConfidenceFloor,
             snapshotFetchedAt: summary.fetchedAt,
             requestedAt,
             receivedAt,
@@ -164,6 +177,9 @@ function maybeKickAiPoll(
           })
         : null;
       useTerminal.getState().setAiProposal(proposal);
+      // Warm the verdict cache so a later CONTROL cycle for the same trade can
+      // answer instantly (stale-while-revalidate).
+      jevCache.put(proposal, receivedAt);
       if (proposal) {
         journal({
           kind: "ai",
@@ -198,9 +214,12 @@ function maybeKickAiPoll(
 type AiControlRequestResult = { proposal: AiProposal | null; error: string | null };
 
 /**
- * CONTROL must obtain a judgement for this exact deterministic candidate
- * during this trading cycle. Unlike SUGGEST, this is awaited by the cycle
- * before it can reach signing. A failure is surfaced to the decision log.
+ * CONTROL asks Jev about this exact deterministic candidate during this
+ * trading cycle. The cycle waits for the answer for at most
+ * JEV_WAIT_BUDGET_MS at its execution gate (see resolveJevControl); this
+ * request keeps running past the budget and still warms the verdict cache.
+ * It never rejects: every failure resolves to `{ proposal: null, error }`,
+ * which the gate treats as "no usable answer" (fail-open to the engine).
  */
 async function requestAiControlProposal(
   snap: LeefSnapshot,
@@ -218,7 +237,13 @@ async function requestAiControlProposal(
     return { proposal: null, error: "CONTROL requires a live market snapshot" };
   }
 
-  const summary = aiSummaryOf(snap, b, balances, candidateKind, candidateKey, candidateDetails);
+  // Screen unknown tokens first, but never for more than a fraction of the
+  // wait budget. Known tokens (LEEF, WAX, SAT, stables...) skip it entirely.
+  const screenTokens = candidateScreenTokens({ kind: candidateKind, key: candidateKey, ...candidateDetails });
+  await awaitWithin(prefetchTokenRisk(screenTokens), 600);
+  const summary = aiSummaryOf(snap, b, balances, candidateKind, candidateKey, candidateDetails, {
+    tokenRisk: cachedTokenRisk(screenTokens),
+  });
   const requestedAt = Date.now();
   try {
     const result = await askJevDetailed(summary, buildAiQuestions(summary));
@@ -240,6 +265,7 @@ async function requestAiControlProposal(
     }
 
     const proposal = parseAiProposal(result.answers, {
+      confidenceFloor: summary.riskLimits.jevConfidenceFloor,
       snapshotFetchedAt: summary.fetchedAt,
       requestedAt,
       receivedAt,
@@ -249,6 +275,9 @@ async function requestAiControlProposal(
       candidate: summary.candidate,
       allowedActions: summary.allowedActions,
     });
+    // Remember every parsed answer (accept or reject) for the cache even if
+    // the gate has already moved on — the next cycle for this trade reuses it.
+    jevCache.put(proposal, receivedAt);
     if (!proposal) {
       const error = "Jev returned an answer that did not satisfy the candidate, safety or response-schema checks";
       useTerminal.getState().setAiProposal(null);
@@ -280,7 +309,7 @@ async function requestAiControlProposal(
       decision: proposal.action,
       strategy: b.strategy,
       mode,
-      reason: `jev CONTROL proposal ${proposal.action} · provider=${result.provider ?? "primary/unknown"} · confidence=${proposal.confidence.toFixed(2)} · snapshot=${proposal.snapshotFetchedAt}`,
+      reason: `jev CONTROL proposal ${proposal.action} · provider=${result.provider ?? "primary/unknown"} · confidence=${proposal.confidence.toFixed(2)} · snapshot=${proposal.snapshotFetchedAt}${proposal.blockedBy ? ` · blockedBy=${proposal.blockedBy}` : ""}`,
       latencyMs: receivedAt - requestedAt,
       confidence: proposal.confidence,
       regime: summary.market.regime,
@@ -1189,9 +1218,11 @@ async function runBotOnceInner(
   // CONTROL starts a candidate-bound request now and awaits this same promise
   // at its execution gate. SUGGEST remains background/non-blocking.
   let controlProposalPromise: Promise<AiControlRequestResult> | null = null;
+  let controlRequestStartedAt = Date.now();
   const aiModeAtCandidate = useTerminal.getState().aiControl;
   if (!opts?.dry && aiModeAtCandidate === "control" && candidateKind !== "other") {
     useTerminal.getState().setAiProposal(null);
+    controlRequestStartedAt = Date.now();
     controlProposalPromise = requestAiControlProposal(
       snap, b, balances, mode, candidateKind, candidateKey, candidateDetails,
     );
@@ -1287,101 +1318,124 @@ async function runBotOnceInner(
   }
 
   // ── Jev (AI) candidate-judgement seam ─────────────────────────────────
-  // Jev may ACCEPT or REJECT only the exact buy/swap candidate already
-  // generated by the deterministic engine. The proposal is bound to snapshot,
-  // candidate kind, token pair, amount and route signature; Jev cannot invent
-  // a new action, token pair, amount or route. CONTROL requires a fresh,
-  // high-confidence matching judgement. Rejected, stale or mismatched
-  // candidates pause; protective engine exits (sell/stop) bypass Jev and
-  // always remain active. Accepted candidates still pass the unchanged
-  // gauntlet below (bounds → learned ceiling → size re-scan → exact/verify
-  // gates → governor → resource preflight → policy → simulation → sign →
-  // reconcile).
+  // Jev may ACCEPT, CAP or REJECT only the exact buy/swap/arb candidate the
+  // deterministic engine already generated. It cannot invent an action, token
+  // pair, amount or route, and it can never enlarge the candidate: its size
+  // bucket is a cap on the engine's amount (quarter / half / full).
+  //
+  //   explicit NO (sub-floor p(yes), toxicity or regime veto) → candidate paused
+  //   cached token screen flags a token as high-risk           → candidate paused
+  //   usable YES (live, or a still-valid recent one)           → proceeds, capped
+  //   timeout / error / malformed / stale / no cache           → FAIL OPEN: the
+  //       engine's own verdict stands and the candidate continues unchanged
+  //
+  // The wait is bounded (JEV_WAIT_BUDGET_MS from request start), so a slow or
+  // unavailable Jev never stalls a legal trade — and, because it can only
+  // ever remove or shrink a candidate, never makes one riskier. Protective
+  // engine exits (sell/stop) bypass Jev entirely. Whatever proceeds still
+  // passes the unchanged gauntlet below (bounds → learned ceiling → size
+  // re-scan → exact/verify gates → governor → resource preflight → policy →
+  // simulation → sign → reconcile).
   if (
     useTerminal.getState().aiControl === "control" &&
     (decision.kind === "buy" || decision.kind === "swap" || decision.kind === "arb")
   ) {
-    // Unlike the old fire-and-forget poll, CONTROL waits for the response
-    // started for this exact candidate earlier in this same cycle.
-    const controlResult = controlProposalPromise
-      ? await controlProposalPromise
-      : { proposal: null, error: "No Jev judgement request was created for this candidate" };
-    const p = controlResult.proposal;
+    const waitLeftMs = Math.max(0, JEV_WAIT_BUDGET_MS - (Date.now() - controlRequestStartedAt));
+    const live = controlProposalPromise
+      ? await awaitWithin(controlProposalPromise, waitLeftMs)
+      : { proposal: null, error: "no Jev request was created for this candidate" };
     const currentSnapshotAt = snapFreshAtMs(snap);
-    const fresh: AiProposal | null =
-      Number.isFinite(currentSnapshotAt) &&
-      isAiProposalFresh(
-        p,
-        new Date(currentSnapshotAt).toISOString(),
-        Date.now(),
-        AI_PROPOSAL_MAX_AGE_MS,
-      ) &&
-      p?.candidateKind === candidateKind &&
-      p?.candidateKey === candidateKey
-        ? p
-        : null;
+    const candidateSummary: AiCandidateSummary = { kind: candidateKind, key: candidateKey, ...candidateDetails };
+    const outcome = resolveJevControl({
+      live,
+      candidateKind,
+      candidateKey,
+      candidate: candidateSummary,
+      snapshotAtIso: Number.isFinite(currentSnapshotAt) ? new Date(currentSnapshotAt).toISOString() : null,
+      now: Date.now(),
+      floor: jevConfidenceFloor(b.risk.minConfidence),
+      tokenRisk: cachedTokenRisk(candidateScreenTokens(candidateSummary)),
+    });
     const aiHold = (reason: string): Decision => {
       b.pushDecision({ kind: "hold", mode, reason, priceUsd: snap.leefUsd });
       b.setLastReason(reason);
       return { kind: "hold", reason };
     };
-    if (!fresh) {
-      const detail = controlResult.error
-        ? `Jev unavailable/rejected (${controlResult.error})`
-        : "no fresh judgement matched this exact candidate";
-      return aiHold(`AI control: ${detail} — candidate paused`);
+    const gateCtx = { strategy: b.strategy, mode, leefUsd: book.leefUsd, waxUsd: book.waxUsd } as const;
+
+    if (outcome.kind === "reject") {
+      journal({
+        kind: "gate",
+        gate: "ai",
+        pass: false,
+        aiSource: "jev",
+        aiVerdict: "reject",
+        aiVerdictSource: outcome.source,
+        reason: outcome.why,
+        ...gateCtx,
+      });
+      return aiHold(`AI control: ${outcome.why} — candidate paused`);
     }
-    journal({
-      kind: "gate",
-      gate: "ai",
-      pass: fresh.confidence >= AI_EXEC_CONFIDENCE_MIN && fresh.action !== "hold",
-      reason: `Jev ${fresh.action} ${fresh.candidateKind} candidate · weakest=${fresh.weakest} conf=${fresh.confidence.toFixed(2)} · ${fresh.rationale}`,
-      strategy: b.strategy,
-      mode,
-      leefUsd: book.leefUsd,
-      waxUsd: book.waxUsd,
-    });
-    if (fresh.confidence < AI_EXEC_CONFIDENCE_MIN) {
-      return aiHold(
-        `AI control: Jev ${fresh.action} below confidence floor (${fresh.confidence.toFixed(2)} < ${AI_EXEC_CONFIDENCE_MIN}) — candidate paused`,
-      );
-    }
-    if (fresh.action === "hold") {
-      return aiHold(`AI control: Jev rejected the ${fresh.candidateKind} candidate — ${fresh.rationale}`);
-    }
-    const tag = `AI · Jev accepted ${fresh.candidateKind} conf=${fresh.confidence.toFixed(2)} · ${fresh.rationale}`;
-    if (decision.kind === "arb" && fresh.action === "arb") {
-      // The exact atomic round-trip was already sized and simulated by the
-      // deterministic engine. Jev can accept/reject it, but cannot resize it.
-      decision = { ...decision, reason: tag };
-    } else if (decision.kind === "buy" && fresh.action === "buy") {
-      const sizePct = Math.min(100, Math.max(1, Number(fresh.params.sizePct ?? "100"))) / 100;
-      // Jev's bucket is a HARD CAP on the engine candidate, never a request
-      // to increase it. If the selected fraction falls below minTrade, sit out.
-      const jevMaxIn = Math.min(bounds.maxIn, decision.amountIn * sizePct);
-      if (jevMaxIn + 1e-12 < bounds.minIn) {
-        return aiHold("AI control: Jev size bucket falls below the deterministic minimum trade — candidate paused");
-      }
-      bounds = {
-        ...bounds,
-        maxIn: jevMaxIn,
-        effectiveMaxUsd: Math.min(bounds.effectiveMaxUsd, jevMaxIn * bounds.quoteUsd),
-      };
-      const route = bestExecutionRoute(book.pools, book.aux, jevMaxIn, quoteTok, baseTok);
-      if (!route) return aiHold("AI control: accepted buy candidate has no executable route on the refreshed book");
-      decision = { kind: "buy", amountIn: jevMaxIn, route, reason: tag, confidence: fresh.confidence };
-    } else if (decision.kind === "swap" && fresh.action === "swap") {
-      const sizePct = Math.min(100, Math.max(1, Number(fresh.params.sizePct ?? "100"))) / 100;
-      const tokenIn = decision.tokenIn;
-      const tokenOut = decision.tokenOut;
-      const held = balances[tokenIn] ?? 0;
-      if (!(held > 0)) return aiHold("AI control: swap candidate input is no longer held");
-      const amountIn = decision.amountIn * sizePct;
-      const route = bestExecutionRoute(book.pools, book.aux, amountIn, tokenIn, tokenOut);
-      if (!route) return aiHold("AI control: accepted swap candidate has no executable route on the refreshed book");
-      decision = { ...decision, amountIn, route, reason: tag };
+
+    if (outcome.kind === "engine") {
+      // Fail-open: journaled for the evidence record, deliberately not pushed
+      // to the decision log every cycle (an unavailable Jev would spam it).
+      journal({
+        kind: "gate",
+        gate: "ai",
+        pass: true,
+        aiSource: "jev",
+        aiVerdict: "engine",
+        reason: outcome.why,
+        ...gateCtx,
+      });
     } else {
-      return aiHold("AI control: Jev response did not match the deterministic candidate type");
+      const fresh = outcome.proposal;
+      const fraction = sizeFractionOf(fresh);
+      journal({
+        kind: "gate",
+        gate: "ai",
+        pass: true,
+        aiSource: "jev",
+        aiVerdict: "accept",
+        aiVerdictSource: outcome.source,
+        aiSizePct: Math.round(fraction * 100),
+        reason: outcome.why,
+        ...gateCtx,
+      });
+      // The decision-log line the owner reads: why Jev let this one through.
+      const tag = `Why Jev chose this · ${outcome.why}`;
+      if (decision.kind === "arb" && fresh.action === "arb") {
+        // The exact atomic round-trip was already sized and simulated by the
+        // deterministic engine. Jev can accept/reject it, but cannot resize it.
+        decision = { ...decision, reason: tag };
+      } else if (decision.kind === "buy" && fresh.action === "buy") {
+        // Jev's bucket is a HARD CAP on the engine candidate, never a request
+        // to increase it. If the capped amount falls below minTrade, sit out.
+        const jevMaxIn = Math.min(bounds.maxIn, decision.amountIn * fraction);
+        if (jevMaxIn + 1e-12 < bounds.minIn) {
+          return aiHold("AI control: Jev size cap falls below the deterministic minimum trade — candidate paused");
+        }
+        bounds = {
+          ...bounds,
+          maxIn: jevMaxIn,
+          effectiveMaxUsd: Math.min(bounds.effectiveMaxUsd, jevMaxIn * bounds.quoteUsd),
+        };
+        const route = bestExecutionRoute(book.pools, book.aux, jevMaxIn, quoteTok, baseTok);
+        if (!route) return aiHold("AI control: accepted buy candidate has no executable route on the refreshed book");
+        decision = { kind: "buy", amountIn: jevMaxIn, route, reason: tag, confidence: fresh.confidence };
+      } else if (decision.kind === "swap" && fresh.action === "swap") {
+        const tokenIn = decision.tokenIn;
+        const tokenOut = decision.tokenOut;
+        const held = balances[tokenIn] ?? 0;
+        if (!(held > 0)) return aiHold("AI control: swap candidate input is no longer held");
+        const amountIn = decision.amountIn * fraction;
+        const route = bestExecutionRoute(book.pools, book.aux, amountIn, tokenIn, tokenOut);
+        if (!route) return aiHold("AI control: accepted swap candidate has no executable route on the refreshed book");
+        decision = { ...decision, amountIn, route, reason: tag };
+      } else {
+        return aiHold("AI control: Jev response did not match the deterministic candidate type");
+      }
     }
   }
 

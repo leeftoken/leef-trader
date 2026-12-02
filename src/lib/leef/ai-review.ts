@@ -32,6 +32,115 @@ import {
 } from "./learning-store";
 import { aggregateEntries, journal, type JournalEntry } from "./journal";
 
+type AttributionClass = "jevAccepted" | "jevFailOpen" | "engineOnly" | "unattributed";
+type AttributionBucket = { trades: number; wins: number; realizedPnlUsd: number };
+
+const emptyBucket = (): AttributionBucket => ({ trades: 0, wins: 0, realizedPnlUsd: 0 });
+
+const isAiGate = (e: JournalEntry): boolean =>
+  e.kind === "gate" && e.gate === "ai" && e.aiSource === "jev" && e.aiVerdict != null;
+
+const isRealizedExecution = (e: JournalEntry): boolean =>
+  e.kind === "execution" &&
+  (e.status === "confirmed" || e.status === "included" || e.status === "paper");
+
+/**
+ * Pair Jev CONTROL verdicts with realized outcomes, strictly by evidence:
+ *
+ *  - A swap or arb realizes PnL in the cycle that executed it, so it takes the
+ *    class of that cycle's Jev gate entry (accepted by Jev / ran fail-open
+ *    because Jev gave no usable answer / no Jev gate at all = engine only).
+ *  - A buy realizes nothing until its exit. The bot holds one position at a
+ *    time, so a sell's realized PnL is attributed to the class of the buy that
+ *    opened that position. A sell with no buy in the journal window is
+ *    "unattributed" rather than guessed.
+ *  - Unknown/failed executions and entries without a finite pnlUsd are skipped.
+ *
+ * Live and paper results are never mixed.
+ */
+function buildJevAttribution(entries: JournalEntry[]) {
+  const sorted = [...entries].sort((a, b) => a.ts - b.ts);
+  const verdictByCycle = new Map<string, NonNullable<JournalEntry["aiVerdict"]>>();
+  for (const e of sorted) {
+    if (isAiGate(e) && e.cycleId && e.aiVerdict) verdictByCycle.set(e.cycleId, e.aiVerdict);
+  }
+  const classOfCycle = (cycleId: string | undefined): AttributionClass => {
+    const v = cycleId ? verdictByCycle.get(cycleId) : undefined;
+    if (v === "accept") return "jevAccepted";
+    if (v === "engine") return "jevFailOpen";
+    return "engineOnly";
+  };
+  const mk = () => ({
+    jevAccepted: emptyBucket(),
+    jevFailOpen: emptyBucket(),
+    engineOnly: emptyBucket(),
+    unattributed: emptyBucket(),
+  });
+  const out: Record<"live" | "paper", Record<AttributionClass, AttributionBucket>> = {
+    live: mk(),
+    paper: mk(),
+  };
+  const openClass: Record<"live" | "paper", AttributionClass | null> = { live: null, paper: null };
+  const record = (mode: "live" | "paper", cls: AttributionClass, pnl: number) => {
+    const bucket = out[mode][cls];
+    bucket.trades += 1;
+    if (pnl > 0) bucket.wins += 1;
+    bucket.realizedPnlUsd += pnl;
+  };
+  for (const e of sorted) {
+    if (!isRealizedExecution(e)) continue;
+    const mode: "live" | "paper" = e.mode === "live" ? "live" : "paper";
+    if (e.action === "buy") {
+      openClass[mode] = classOfCycle(e.cycleId);
+      continue;
+    }
+    const pnl = e.pnlUsd;
+    if (typeof pnl !== "number" || !Number.isFinite(pnl)) continue;
+    if (e.action === "sell") {
+      record(mode, openClass[mode] ?? "unattributed", pnl);
+      openClass[mode] = null;
+    } else if (e.action === "swap" || e.action === "arb") {
+      record(mode, classOfCycle(e.cycleId), pnl);
+    }
+  }
+  return out;
+}
+
+/** Gate-verdict counts, size caps and what the vetoed candidates would have done. */
+function buildJevControlSummary(entries: JournalEntry[]) {
+  const gates = entries.filter(isAiGate);
+  const verdicts = { accept: 0, reject: 0, engine: 0 };
+  const rejectionsBySource = { live: 0, cache: 0, screen: 0 };
+  const rejectedCycles = new Set<string>();
+  const capPcts: number[] = [];
+  for (const g of gates) {
+    if (g.aiVerdict) verdicts[g.aiVerdict] += 1;
+    if (g.aiVerdict === "reject") {
+      if (g.aiVerdictSource) rejectionsBySource[g.aiVerdictSource] += 1;
+      if (g.cycleId) rejectedCycles.add(g.cycleId);
+    }
+    if (g.aiVerdict === "accept" && typeof g.aiSizePct === "number" && Number.isFinite(g.aiSizePct)) {
+      capPcts.push(g.aiSizePct);
+    }
+  }
+  const rejectionOutcomes = { TRUE_HOLD: 0, FALSE_HOLD: 0, NEUTRAL_HOLD: 0, unlabeled: 0 };
+  const labeled = new Set<string>();
+  for (const e of entries) {
+    if (e.kind !== "counterfactual" || !e.cfLabel || !e.cycleId || !rejectedCycles.has(e.cycleId)) continue;
+    rejectionOutcomes[e.cfLabel] += 1;
+    labeled.add(e.cycleId);
+  }
+  rejectionOutcomes.unlabeled = [...rejectedCycles].filter((c) => !labeled.has(c)).length;
+  return {
+    gateVerdicts: verdicts,
+    rejectionsBySource,
+    rejectionOutcomes,
+    meanAcceptedSizeCapPct: capPcts.length
+      ? capPcts.reduce((sum, v) => sum + v, 0) / capPcts.length
+      : null,
+  };
+}
+
 /**
  * Compact, structured Jev evidence for the strategic AI Helper. Confidence is
  * model-reported, not proven calibration; these summaries are for pattern
@@ -63,9 +172,14 @@ export function buildJevEvidence(entries: JournalEntry[]): Record<string, unknow
   return {
     totalProposals: proposals.length,
     note:
-      "Jev confidence is model-reported, not calibrated accuracy. Proposal counts and confidence do not prove profitability. Do not infer a proposal's outcome unless a matching execution record exists.",
+      "Jev confidence is model-reported, not calibrated accuracy. Proposal counts and confidence do not prove profitability. " +
+      "`attribution` pairs Jev CONTROL verdicts with realized PnL from matching execution records only: a swap/arb by its own cycle, " +
+      "a sell by the buy that opened the position. Small samples and a single-position bot mean it is evidence to inspect, not proof " +
+      "that Jev caused the result. Live and paper are reported separately.",
     byAction: Object.fromEntries(Object.entries(byAction).map(([key, items]) => [key, summarize(items)])),
     byRegime: Object.fromEntries(Object.entries(byRegime).map(([key, items]) => [key, summarize(items)])),
+    control: buildJevControlSummary(entries),
+    attribution: buildJevAttribution(entries),
     recent: proposals.slice(0, 25).map((e) => ({
       at: e.ts,
       action: e.decision,
@@ -112,9 +226,11 @@ export async function evidenceReviewContext(): Promise<Record<string, unknown>> 
     }));
   return {
     instruction:
-      "Review the evidence and the structured Jev proposal history. Treat model-reported " +
-      "confidence as uncalibrated until paired with outcomes; do not infer profitability " +
-      "from confidence alone. If — and only if — the data supports it, you may add a " +
+      "Review the evidence, the structured Jev proposal history, Jev's CONTROL gate verdicts " +
+      "and the realized-PnL attribution (jevEvidence.control / jevEvidence.attribution). Treat " +
+      "model-reported confidence as uncalibrated until paired with outcomes; do not infer " +
+      "profitability from confidence alone, and do not claim Jev caused a result from a small " +
+      "sample. If — and only if — the data supports it, you may add a " +
       "`learning_artifacts` array of {type, scopeKey, value, confidence, reason}. " +
       "type must be POOL_SLIPPAGE_PROFILE (expected realized slippage %, 0.02–0.75) or " +
       "POOL_SIZE_MULTIPLIER (size-ceiling factor, 0.5–1.0; 1 = no constraint). scopeKey " +

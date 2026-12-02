@@ -115,8 +115,10 @@ Full details in [SECURITY](./docs/SECURITY.md). Vulnerability reports:
   evidence journal. It cannot sign. An optional **Jev CONTROL** mode
   (default OFF, explicit confirm) can submit trade *candidates* through the
   same risk/policy gauntlet as the deterministic bot. CONTROL cannot
-  suppress protective exits or bypass the firewall. Once granted, CONTROL
-  currently persists across reloads.
+  suppress protective exits or bypass the firewall. CONTROL is session-only:
+  a reload returns it to OFF. Jev can say NO to or cap (never enlarge) an
+  engine candidate; if it is slow or down the engine's own verdict applies.
+  See [AI-CONTROL](./docs/AI-CONTROL.md).
 - **Backtester: PLANNED.** Strategy calibration currently learns from live /
   paper results only (predicted-vs-realized edge memory).
 - Paper fills use the same route math but do not simulate partial fills,

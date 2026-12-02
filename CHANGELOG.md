@@ -2,6 +2,37 @@
 
 All notable changes to LEEF Trader. Dates are commit-era, not release tags.
 
+## Unreleased — Jev in control (optimization)
+
+Jev (TypeSafe System One) now steers an eligible engine candidate with a
+bounded wait, a structured decision and honest evidence. Deterministic hard
+guards (`min_out`, max impact, pool-share cap, position cap, drawdown, daily
+loss, cooldown, policy firewall, trade-only non-custodial permissions) are
+unchanged. See `docs/AI-CONTROL.md`.
+
+- **feat(jev): stale-while-revalidate verdict cache + 2.5 s wait budget** —
+  `jev-cache.ts`. Explicit NO, sub-floor, toxicity/regime veto, or a cached
+  high-risk token flag pauses the candidate; a timeout, error, malformed or
+  stale answer fails open to the engine's own verdict. Jev can only remove or
+  shrink a candidate, never enlarge one.
+- **feat(jev): structured decision** — yes/no (preset-linked floor: 0.85 /
+  0.75 / 0.70), quarter/half/full size cap clamped to [0.25, 1.0], toxicity
+  and regime-fit judgments; "Why Jev chose this" in the decision log.
+- **feat(jev): real multi-pair state** — USD marks for the bot's own base and
+  quote tokens, SAT books, candidate-route fee tier / tick spacing / depth /
+  fee APR / size-to-liquidity; no more LEEF-only labels.
+- **feat(jev): cached token screen on the bot path** — `jev-toxicity.ts`;
+  `/api/token-risk` now goes through the shared Signer Jev gateway first.
+- **feat(ai-review): PPQ Helper evidence** — Jev gate verdicts, vetoes with
+  their counterfactual labels, and realized-PnL attribution (live and paper
+  separate).
+- **fix(pools): 13234 / 13238 are no longer hard-banned** — normal dust,
+  liquidity, impact and `min_out` guards apply; SAT books get a real TVL
+  estimate through WAX/WAXWBTC/WAXWETH counterparts only; `SAT@sattoken1111`
+  is a known token.
+- **docs:** AI-CONTROL, AI, WAX-MICRO-TRADING and README match the code
+  (CONTROL is session-only; Jev only works while the tab is open).
+
 ## Unreleased — 2026-11-09 security audit (no trading-logic changes)
 
 Re-audit of the public app. Findings in `AUDIT-2026-11-09.md`. Safe

@@ -32,6 +32,7 @@ export type TokenRiskLevel = "ok" | "caution" | "warning";
 export const KNOWN_TOKENS: readonly string[] = [
   "WAX@eosio.token",
   "LEEF@leefmaincorp",
+  "SAT@sattoken1111",
   "USDT@usdt.alcor",
   "WAXUSDT@eth.token",
   "WAXUSDC@eth.token",

@@ -8,7 +8,7 @@ import {
 } from "@/lib/market/stables";
 import type { PriceSource } from "@/lib/market/price-oracle";
 import { registryToken } from "./token-registry";
-import { isBrokenPool, reserveTvlUsd } from "./tvl-estimate";
+import { reserveTvlUsd } from "./tvl-estimate";
 
 /**
  * The tradable token universe on Alcor/WAX, built from the full pool list.
@@ -193,7 +193,6 @@ export function buildUniverse(rawPools: unknown, waxUsd: number): UniverseToken[
     const id = Number(p.id);
     const volume24Usd = num(p.volumeUSD);
     if (!a || !b || !Number.isFinite(id)) continue;
-    if (isBrokenPool(id)) continue;
     // Alcor's tvlUSD is 0 for pools it can't price (all SAT pairs); estimate
     // from the WAX / trusted-stable side instead of dropping them as dust.
     const tvlUsd = reserveTvlUsd(num(p.tvlUSD), a, b, waxUsd).usd;

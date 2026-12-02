@@ -1,6 +1,8 @@
 /**
  * Client for the server-side token screen (POST /api/token-risk).
- * Advisory UI only — never imported by the trade path (see ai-boundary test).
+ * Advisory only. The trade path never imports this file; the Jev CONTROL seam
+ * reaches it solely through jev-toxicity.ts, a cached, fail-open read (see the
+ * ai-boundary test).
  * Any failure resolves to null: the swap desk then simply shows no notice.
  */
 import { isKnownToken, type TokenRisk, type TokenRiskInput } from "./token-risk-core";

@@ -24,6 +24,11 @@ describe("token-risk-core", () => {
     expect(isKnownToken({ symbol: "WAXDAO", contract: "mdcryptonfts" })).toBe(false);
   });
 
+  it("treats the official SAT token as known, but not a same-symbol clone", () => {
+    expect(isKnownToken({ symbol: "SAT", contract: "sattoken1111" })).toBe(true);
+    expect(isKnownToken({ symbol: "SAT", contract: "satclone1111" })).toBe(false);
+  });
+
   it("batches every token into one request with two Nouls each", () => {
     const req = buildJevRequest([
       { symbol: "EUSD", contract: "futureusd.gm" },

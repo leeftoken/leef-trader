@@ -5,9 +5,16 @@
  * Reply: { available: true, results: { "SYM@contract": { copycat, scam } } }
  *        or { available: false } when the service is not configured / down.
  *
- * The TypeSafe key is read from the server env var TYPESAFE_API_KEY and never
- * leaves this function (not returned, not logged). Advisory only: the result is
- * a UI warning and is never an input to trading, signing or gates.
+ * Provider path: the shared LEEF Signer Jev gateway (/api/judge) first — the
+ * same path /api/jev uses, so the screen works wherever Jev works without a
+ * second copy of the key. Only if the gateway is unreachable and a legacy
+ * server env var TYPESAFE_API_KEY exists is the TypeSafe API called directly.
+ * Neither a key nor an upstream body is ever returned or logged.
+ *
+ * Consumers: the swap desk's advisory notice, and the Jev CONTROL seam via a
+ * cached, fail-open read (src/lib/leef/jev-toxicity.ts). Unavailable or slow
+ * means { available: false } and nothing is blocked; only an explicit cached
+ * high-risk score can veto a candidate there. This route itself never signs.
  */
 import {
   buildJevRequest,
@@ -16,13 +23,19 @@ import {
   parseTokenRiskRequest,
   tokenId,
   type TokenRisk,
+  type TokenRiskInput,
 } from "../src/lib/leef/token-risk-core.js";
 import { guard } from "./_guard.js";
 
 declare const process: { env: Record<string, string | undefined> };
 
+const GATEWAY_URL =
+  process.env.LEEF_JEV_GATEWAY_URL ||
+  process.env.TYPESAFE_BACKUP_URL ||
+  "https://leef-trader-ai.leef-trader.workers.dev/api/judge";
 const ENDPOINT = "https://api.typesafe.ai/v1/systemone";
-const TIMEOUT_MS = 3_000;
+/** Whole-screen deadline across the gateway and the legacy fallback. Under the client's 4 s. */
+const TIMEOUT_MS = 3_500;
 const CACHE_TTL_MS = 6 * 3600_000;
 const cache = new Map<string, { at: number; risk: TokenRisk }>();
 
@@ -31,6 +44,44 @@ const cache = new Map<string, { at: number; risk: TokenRisk }>();
 // the 6h per-token cache above. In-memory — per warm instance, like `cache`.
 const REPLY_TTL_MS = 60_000;
 const replyCache = new Map<string, { at: number; results: Record<string, TokenRisk> }>();
+
+/** Ask the gateway, then (only if it failed) the legacy direct key. Null = unavailable. */
+async function askProvider(todo: readonly TokenRiskInput[]): Promise<unknown | null> {
+  const deadline = Date.now() + TIMEOUT_MS;
+  const request = buildJevRequest(todo);
+  const remaining = (): number => Math.max(250, deadline - Date.now());
+
+  try {
+    // The gateway fixes the model from its private manifest: send no model,
+    // no Authorization header and no key.
+    const res = await fetch(GATEWAY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ state: request.state, questions: request.questions }),
+      signal: AbortSignal.timeout(remaining()),
+    });
+    if (res.ok) {
+      const data: unknown = await res.json().catch(() => null);
+      if (data && typeof data === "object" && (data as { answers?: unknown }).answers) return data;
+    }
+  } catch {
+    /* fall through to the legacy path */
+  }
+
+  const key = process.env.TYPESAFE_API_KEY;
+  if (!key || Date.now() >= deadline) return null;
+  try {
+    const res = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(remaining()),
+    });
+    return res.ok ? await res.json().catch(() => null) : null;
+  } catch {
+    return null;
+  }
+}
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -75,25 +126,15 @@ export async function POST(request: Request): Promise<Response> {
     return json({ available: true, results });
   }
 
-  const key = process.env.TYPESAFE_API_KEY;
-  if (!key) return json({ available: false });
-
-  try {
-    const res = await fetch(ENDPOINT, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify(buildJevRequest(todo)),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!res.ok) return json({ available: false });
-    const parsed = parseJevResponse(await res.json(), todo);
-    for (const [id, risk] of Object.entries(parsed)) {
-      cache.set(id, { at: now, risk });
-      results[id] = risk;
-    }
-    replyCache.set(replyKey, { at: now, results });
-    return json({ available: true, results });
-  } catch {
-    return json({ available: false });
+  const upstream = await askProvider(todo);
+  if (!upstream) return json({ available: false });
+  const parsed = parseJevResponse(upstream, todo);
+  // A reply that scored none of the requested tokens is "unavailable", not "safe".
+  if (Object.keys(parsed).length === 0) return json({ available: false });
+  for (const [id, risk] of Object.entries(parsed)) {
+    cache.set(id, { at: now, risk });
+    results[id] = risk;
   }
+  replyCache.set(replyKey, { at: now, results });
+  return json({ available: true, results });
 }

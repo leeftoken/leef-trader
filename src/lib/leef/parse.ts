@@ -1,4 +1,4 @@
-import { isBrokenPool, reserveTvlUsd, wantsTvlEstimate } from "./tvl-estimate";
+import { reserveTvlUsd, SAT_TOKEN_ID, wantsTvlEstimate } from "./tvl-estimate";
 import { feeToPct, isLeefToken, isWaxToken, q64Price } from "./amm";
 import type { AuxPool, LeefPool, LiveTrade, TokenRef } from "./types";
 import { isTrustedStable } from "@/lib/market/stables";
@@ -43,7 +43,6 @@ export function parseAllPools(raw: unknown): { leef: LeefPool[]; aux: AuxPool[] 
     if (!a || !b) continue;
     const id = Number(p.id);
     if (!Number.isFinite(id)) continue;
-    if (isBrokenPool(id)) continue; // broken / near-empty pools are never priced or routed
     const fee = num(p.fee) || 3000;
     const tvlUsd = num(p.tvlUSD ?? p.tvlUsd);
     const volume24Usd = num(
@@ -297,6 +296,28 @@ export type UsdAttach = {
   waxDispersionPct: number;
 };
 
+/**
+ * USD per SAT from the deepest SAT/WAX aux book, using the venue's quoted spot
+ * (priceA/priceB) only — reserves are not a CLMM price. 0 when no SAT/WAX book
+ * quotes a spot price.
+ */
+export function satUsdFromBook(aux: AuxPool[], waxUsd: number): number {
+  if (!(waxUsd > 0)) return 0;
+  let best: { tvl: number; waxPerSat: number } | null = null;
+  for (const p of aux) {
+    const aSat = `${p.tokenA.symbol.toUpperCase()}@${p.tokenA.contract.toLowerCase()}` === SAT_TOKEN_ID;
+    const bSat = `${p.tokenB.symbol.toUpperCase()}@${p.tokenB.contract.toLowerCase()}` === SAT_TOKEN_ID;
+    if (aSat === bSat) continue;
+    const other = aSat ? p.tokenB : p.tokenA;
+    if (!isWaxToken(other)) continue;
+    // priceA = B per 1 A, priceB = A per 1 B → WAX per 1 SAT.
+    const waxPerSat = aSat ? p.priceA : p.priceB;
+    if (!(typeof waxPerSat === "number" && waxPerSat > 0 && Number.isFinite(waxPerSat))) continue;
+    if (!best || p.tvlUsd > best.tvl) best = { tvl: p.tvlUsd, waxPerSat };
+  }
+  return best ? best.waxPerSat * waxUsd : 0;
+}
+
 export function attachUsdPrices(
   pools: LeefPool[],
   aux: AuxPool[],
@@ -395,6 +416,18 @@ export function attachUsdPrices(
   for (const p of aux) {
     if (p.tvlUsd > 0) continue;
     p.tvlUsd = reserveTvlUsd(0, p.tokenA, p.tokenB, waxUsd, leefUsd).usd;
+  }
+  // SAT books against official counterparts Alcor cannot price (WAXWBTC,
+  // WAXWETH): value them from the SAT side, with SAT priced from the deepest
+  // SAT/WAX book — never from the pool being valued. Empty books stay under
+  // the dust threshold and are skipped by the ordinary guards until real
+  // liquidity is added.
+  const satUsd = satUsdFromBook(aux, waxUsd);
+  if (satUsd > 0) {
+    for (const p of aux) {
+      if (p.tvlUsd > 0) continue;
+      p.tvlUsd = reserveTvlUsd(0, p.tokenA, p.tokenB, waxUsd, leefUsd, satUsd).usd;
+    }
   }
 
   return { waxUsd, leefUsd, waxPerLeef, waxConfidence, waxSources, waxDispersionPct };

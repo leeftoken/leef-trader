@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Bot, FlaskConical, ShieldAlert, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Bot, FlaskConical, MonitorOff, ShieldAlert, Sparkles } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -14,13 +14,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
-  AI_EXEC_CONFIDENCE_MIN,
   aiSummaryOf,
   buildAiQuestions,
+  describeJevDecision,
+  jevConfidenceFloor,
   parseAiProposal,
+  sizeFractionOf,
+  type AiCandidateSummary,
   type AiProposal,
   type AiSnapshotSummary,
 } from "@/lib/leef/ai-executor";
+import { JEV_WAIT_BUDGET_MS } from "@/lib/leef/jev-cache";
+import { usdPriceOf } from "@/lib/leef/cost-model";
+import { bestExecutionRoute } from "@/lib/leef/route-optimizer";
 import { askJev } from "@/lib/leef/jev-client";
 import { journal } from "@/lib/leef/journal";
 import { toast } from "@/hooks/useToast";
@@ -60,6 +66,7 @@ async function runJevDryRun(summary: AiSnapshotSummary): Promise<DryRun> {
     return { at, status: "unavailable", reason: "Jev returned no answer (advisory unavailable)" };
   }
   const proposal = parseAiProposal(res.answers, {
+    confidenceFloor: summary.riskLimits.jevConfidenceFloor,
     snapshotFetchedAt: summary.fetchedAt,
     requestedAt: at,
     receivedAt,
@@ -75,7 +82,7 @@ async function runJevDryRun(summary: AiSnapshotSummary): Promise<DryRun> {
   }
   journal({
     kind: "ai",
-    reason: `jev dry-run: ${proposal.action} · confidence ${proposal.confidence.toFixed(2)} · weakest ${proposal.weakest}`,
+    reason: `jev dry-run: ${describeJevDecision(proposal)}`,
   });
   return { at, status: "proposal", proposal };
 }
@@ -83,6 +90,49 @@ async function runJevDryRun(summary: AiSnapshotSummary): Promise<DryRun> {
 /* ------------------------------------------------------------------ */
 /* Panel                                                                */
 /* ------------------------------------------------------------------ */
+
+/**
+ * A real, engine-style candidate for the dry-run: the directional buy the bot
+ * would price right now on the live book (its quote balance, capped to a few
+ * dollars of notional so the question is about a micro-trade). Null when no
+ * executable route exists — then there is honestly nothing to ask Jev about.
+ */
+function previewCandidate(
+  snap: LeefSnapshot,
+  balances: Record<string, number>,
+): Omit<AiCandidateSummary, "kind" | "key"> | null {
+  const b = useBot.getState();
+  const quote = b.quote || "WAX";
+  const base = b.base || "LEEF";
+  const quoteUsd = usdPriceOf(quote, snap) || 0;
+  const held = balances[quote] ?? 0;
+  if (!(held > 0) || !(quoteUsd > 0)) return null;
+  const amountIn = Math.min(held, 5 / quoteUsd);
+  const route = bestExecutionRoute(snap.pools, snap.aux, amountIn, quote, base);
+  if (!route || route.legs.length === 0 || !(route.amountOut > 0)) return null;
+  const metaOf = (symbol: string): string | undefined => {
+    const hit =
+      snap.pools.flatMap((p) => [p.leef, p.pair]).find((t) => t.symbol.toUpperCase() === symbol.toUpperCase()) ??
+      snap.aux.flatMap((p) => [p.tokenA, p.tokenB]).find((t) => t.symbol.toUpperCase() === symbol.toUpperCase());
+    return hit?.contract;
+  };
+  return {
+    tokenIn: quote,
+    tokenInContract: metaOf(quote),
+    tokenOut: base,
+    tokenOutContract: metaOf(base),
+    amountIn,
+    amountUsd: amountIn * quoteUsd,
+    expectedOut: route.amountOut,
+    priceImpactPct: route.priceImpact * 100,
+    liquidityUsd: route.tvlUsd,
+    poolIds: route.poolIds,
+    hops: route.legs.length,
+  };
+}
+
+/** The Jev wait budget in plain seconds, for the copy below. */
+const WAIT_SECONDS = JEV_WAIT_BUDGET_MS / 1000;
 
 /**
  * Derive a Swap-desk prefill from a proposal plus live bot/wallet state.
@@ -97,7 +147,8 @@ function swapPrefill(
   const quote = b.quote || "WAX";
   const base = b.base || "LEEF";
   const balances = useWallet.getState().balances();
-  const sizePct = Math.min(100, Math.max(1, Number(p.params.sizePct ?? "100"))) / 100;
+  // Jev's size bucket is a cap on the engine amount: it can only shrink it.
+  const sizePct = sizeFractionOf(p);
   if (p.action === "buy") {
     const amount = Math.min(p.candidate?.amountIn ?? balances[quote] ?? 0, balances[quote] ?? 0) * sizePct;
     return amount > 0 ? { tokenIn: quote, tokenOut: base, amountIn: String(amount) } : null;
@@ -112,11 +163,25 @@ function swapPrefill(
   return null;
 }
 
-const MODE_COPY: Record<AiControlMode, string> = {
-  off: "Zero Jev calls leave this browser.",
-  suggest: "Jev proposals are advisory — you apply them by hand.",
-  control: `Jev may steer an eligible engine candidate at confidence ≥ ${AI_EXEC_CONFIDENCE_MIN}; engine HOLDs and every hard risk gate remain authoritative.`,
-};
+const modeCopy = (mode: AiControlMode, floor: number): string =>
+  mode === "off"
+    ? "Zero Jev calls leave this browser."
+    : mode === "suggest"
+      ? "Jev proposals are advisory — you apply them by hand."
+      : `Jev may say NO to, or cap the size of, an eligible engine candidate (it needs p(yes) ≥ ${floor.toFixed(2)} for your risk preset). It can never add a trade or enlarge one; engine HOLDs and every hard risk gate remain authoritative. If Jev is slow or down the engine's own verdict applies after ${WAIT_SECONDS}s.`;
+
+/** True while this browser tab is hidden or the page is being suspended. */
+function useTabHidden(): boolean {
+  const [hidden, setHidden] = useState(
+    typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
+  useEffect(() => {
+    const onChange = () => setHidden(document.visibilityState === "hidden");
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return hidden;
+}
 
 export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
   const { mode, persisted, setMode } = useAiControl();
@@ -126,6 +191,9 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
   const [busy, setBusy] = useState(false);
   const [runs, setRuns] = useState<DryRun[]>([]);
   const now = useNow(5000);
+  const botRunning = useBot((s) => s.running);
+  const floor = jevConfidenceFloor(useBot((s) => s.risk.minConfidence));
+  const tabHidden = useTabHidden();
 
   // Latest engine-produced proposal — the bot loop writes it to the
   // terminal store (ephemeral, cleared on mode change).
@@ -148,8 +216,17 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
     if (busy || mode === "off") return;
     setBusy(true);
     try {
+      const balances = useWallet.getState().balances();
+      const details = previewCandidate(snap, balances);
+      if (!details) {
+        setRuns((prev) => [
+          { at: Date.now(), status: "unavailable" as const, reason: "no executable buy route on the live book to judge" },
+          ...prev,
+        ].slice(0, 20));
+        return;
+      }
       const run = await runJevDryRun(
-        aiSummaryOf(snap, useBot.getState(), useWallet.getState().balances(), "preview", "dry-run"),
+        aiSummaryOf(snap, useBot.getState(), balances, "preview", "dry-run", details),
       );
       setRuns((prev) => [run, ...prev].slice(0, 20));
     } finally {
@@ -179,11 +256,12 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
           <div>
             <h2 className="text-lg font-semibold">AI trade control</h2>
             <p className="max-w-prose text-sm text-muted-foreground">
-              Jev (TypeSafe System One) reviews the engine's existing candidate; code decides. 
+              Jev (TypeSafe System One) reviews the engine&apos;s existing candidate and can
+              say NO or cap its size; code decides.{" "}
               <span className="font-medium text-foreground">
-                only when CONTROL is on and confidence ≥ {AI_EXEC_CONFIDENCE_MIN}
+                In CONTROL, a candidate needs p(yes) ≥ {floor.toFixed(2)} for your risk preset
               </span>
-              , and every AI trade still passes all risk gates — freshness, bounds, size
+              , and every trade still passes all risk gates — freshness, bounds, size
               ceiling, exact-quote verify, portfolio governor, resource preflight, policy
               firewall and simulation — before anything is signed.
             </p>
@@ -230,13 +308,34 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
         >
           {mode.toUpperCase()}
         </Badge>
-        <span>{MODE_COPY[mode]}</span>
+        <span>{modeCopy(mode, floor)}</span>
         {!persisted && (
           <span className="font-mono text-[11px] text-subtle">
             · session-only (persisted store flag lands with the core update)
           </span>
         )}
       </div>
+
+      {mode !== "off" && (
+        <div
+          role="note"
+          className={cn(
+            "mt-3 flex items-start gap-2 rounded-lg border p-3 text-xs",
+            tabHidden || (mode === "control" && !botRunning)
+              ? "border-warn/40 bg-warn/5 text-warn"
+              : "border-border bg-bg text-muted-foreground",
+          )}
+        >
+          <MonitorOff className="mt-0.5 size-4 shrink-0" />
+          <p>
+            <span className="font-medium">Jev only works while this tab is open.</span>{" "}
+            This is a browser app, not a 24/7 server: closing or suspending the tab stops the
+            bot and Jev, and any open position stays on-chain unmanaged until you return.
+            {tabHidden && " This tab is hidden right now — the browser may throttle or pause the bot."}
+            {mode === "control" && !botRunning && " The bot is stopped, so Jev has nothing to judge."}
+          </p>
+        </div>
+      )}
 
       <div className="mt-4 rounded-lg border border-border bg-bg p-3 text-sm">
         <div className="flex flex-wrap items-center gap-2">
@@ -291,14 +390,12 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
                 <Badge
                   variant="outline"
                   className={cn(
-                    latest.confidence >= AI_EXEC_CONFIDENCE_MIN
-                      ? "border-leef/40 text-leef"
-                      : "border-warn/40 text-warn",
+                    latest.action !== "hold" ? "border-leef/40 text-leef" : "border-warn/40 text-warn",
                   )}
                 >
-                  {latest.confidence >= AI_EXEC_CONFIDENCE_MIN
-                    ? `would execute in CONTROL (≥ ${AI_EXEC_CONFIDENCE_MIN})`
-                    : `below gate — advisory only (< ${AI_EXEC_CONFIDENCE_MIN})`}
+                  {latest.action !== "hold"
+                    ? `would pass Jev in CONTROL · size ${Math.round(sizeFractionOf(latest) * 100)}% of the engine amount`
+                    : "Jev would reject this in CONTROL — advisory only"}
                 </Badge>
                 {mode === "suggest" && latestPrefill && (
                   <Button variant="outline" size="sm" onClick={() => applyProposal(latest)}>
@@ -326,12 +423,11 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
                     <span className="min-w-0">
                       {r.status === "proposal" ? (
                         <>
-                          <Badge variant={r.proposal.confidence >= AI_EXEC_CONFIDENCE_MIN ? "leef" : "warn"}>
+                          <Badge variant={r.proposal.action !== "hold" ? "leef" : "warn"}>
                             {r.proposal.action}
                           </Badge>{" "}
-                          <span className="font-mono tabular-nums text-muted-foreground">
-                            conf {fmtNum(r.proposal.confidence, { digits: 2 })} · weakest{" "}
-                            {r.proposal.weakest}
+                          <span className="text-muted-foreground">
+                            {describeJevDecision(r.proposal)}
                           </span>
                         </>
                       ) : r.status === "unavailable" ? (
@@ -360,14 +456,19 @@ export function AiExecPanel({ snap }: { snap: LeefSnapshot }) {
             <AlertDialogDescription asChild>
               <div className="space-y-2 text-sm">
                 <p>
-                  In CONTROL, Jev proposals scoring confidence ≥ {AI_EXEC_CONFIDENCE_MIN}{" "}
-                  may steer an already eligible engine candidate <span className="font-medium">with real funds</span>. Jev cannot create a trade when the deterministic engine says HOLD.
+                  In CONTROL, Jev reviews each already eligible engine candidate and may say NO
+                  or cap its size (quarter, half or full) <span className="font-medium">with real funds</span>.
+                  It needs p(yes) ≥ {floor.toFixed(2)} for your risk preset, and it also vetoes
+                  copycat or toxic tokens and poor regime fits. Jev cannot create a trade when
+                  the deterministic engine says HOLD, and it can never enlarge a trade.
+                  If Jev is slow or unavailable, the engine&apos;s own verdict applies after{" "}
+                  {WAIT_SECONDS}s — never a stalled trade.
                 </p>
                 <p>
                   Every AI trade passes the same gates as the deterministic bot: book
                   freshness, USD bounds, learned size ceiling, exact-quote verify, portfolio
                   governor, CPU/NET/RAM preflight, policy firewall and pre-sign simulation.
-                  Below the confidence threshold the proposal is logged and ignored.
+                  Below the floor, the candidate is paused and the reason is logged.
                 </p>
                 <p>
                   If the AI Helper is also in CONTROLLED LEARNING, it does not approve each
@@ -434,14 +535,21 @@ function ProposalView({
           {proposal.action}
         </Badge>
         <span className="font-mono text-xs tabular-nums text-muted-foreground">
-          confidence {fmtNum(proposal.confidence, { digits: 2 })} · weakest: {proposal.weakest}
+          p(yes) {fmtNum(proposal.pYes ?? proposal.confidence, { digits: 2 })}
+          {proposal.floor != null ? ` · floor ${fmtNum(proposal.floor, { digits: 2 })}` : ""}
+          {proposal.toxicity != null ? ` · toxicity ${fmtNum(proposal.toxicity, { digits: 2 })}` : ""}
+          {proposal.regimeFit != null ? ` · regime fit ${fmtNum(proposal.regimeFit, { digits: 2 })}` : ""}
         </span>
         <span className="ml-auto font-mono text-[11px] text-subtle">
           {origin} · {relTime(proposal.fetchedAt, now)}
         </span>
       </div>
+      <p className="text-sm">
+        <span className="font-medium">Why Jev chose this: </span>
+        <span className="text-muted-foreground">{describeJevDecision(proposal)}</span>
+      </p>
       {proposal.rationale && (
-        <p className="text-sm text-muted-foreground">{proposal.rationale}</p>
+        <p className="font-mono text-[11px] text-subtle">{proposal.rationale}</p>
       )}
       {Object.keys(proposal.params).length > 0 && (
         <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs text-muted-foreground">

@@ -136,6 +136,16 @@ export type JournalEntry = {
   aiSource?: "jev" | "helper";
   aiModel?: string;
   aiSnapshotAt?: string;
+  /**
+   * Jev CONTROL outcome on a `gate: "ai"` entry. "accept" and "reject" are
+   * Jev's own verdicts (live or a recent reused one); "engine" means Jev gave
+   * no usable answer and the deterministic engine's verdict stood (fail-open).
+   */
+  aiVerdict?: "accept" | "reject" | "engine";
+  /** Where the verdict came from: a live answer, a reused recent one, or the local token screen. */
+  aiVerdictSource?: "live" | "cache" | "screen";
+  /** Jev's size cap on an accepted candidate, percent of the engine's size (25–100). */
+  aiSizePct?: number;
 
   /** learning entries (artifact lifecycle: proposed/shadow/promoted/rolled_back/expired) */
   artifactId?: string;

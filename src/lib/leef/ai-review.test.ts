@@ -49,4 +49,92 @@ describe("buildJevEvidence", () => {
     expect(evidence.totalProposals).toBe(0);
     expect(evidence.recent).toEqual([]);
   });
+
+  describe("control verdicts and PnL attribution", () => {
+    const gate = (cycleId: string, ts: number, over: Partial<JournalEntry> = {}): JournalEntry => ({
+      ts,
+      kind: "gate",
+      gate: "ai",
+      aiSource: "jev",
+      aiVerdict: "accept",
+      aiVerdictSource: "live",
+      aiSizePct: 50,
+      pass: true,
+      cycleId,
+      mode: "live",
+      ...over,
+    });
+    const exec = (cycleId: string, ts: number, over: Partial<JournalEntry> = {}): JournalEntry => ({
+      ts,
+      kind: "execution",
+      cycleId,
+      mode: "live",
+      status: "confirmed",
+      action: "swap",
+      ...over,
+    });
+    type Ev = {
+      control: {
+        gateVerdicts: Record<string, number>;
+        rejectionsBySource: Record<string, number>;
+        rejectionOutcomes: Record<string, number>;
+        meanAcceptedSizeCapPct: number | null;
+      };
+      attribution: Record<"live" | "paper", Record<string, { trades: number; wins: number; realizedPnlUsd: number }>>;
+    };
+
+    it("attributes swap/arb PnL to its own cycle and a sell to the buy that opened the position", () => {
+      const ev = buildJevEvidence([
+        gate("c1", 1),
+        exec("c1", 2, { action: "swap", pnlUsd: 0.4 }),
+        gate("c2", 3, { aiVerdict: "engine", aiVerdictSource: undefined, aiSizePct: undefined }),
+        exec("c2", 4, { action: "arb", pnlUsd: -0.1 }),
+        exec("c3", 5, { action: "swap", pnlUsd: 0.2 }), // no Jev gate that cycle
+        gate("c4", 6, { aiSizePct: 100 }),
+        exec("c4", 7, { action: "buy" }),
+        exec("c5", 8, { action: "sell", pnlUsd: 1.5 }),
+        exec("c6", 9, { action: "sell", pnlUsd: -0.3 }), // no buy before it → unattributed
+      ]) as unknown as Ev;
+      const live = ev.attribution.live;
+      expect(live.jevAccepted).toEqual({ trades: 2, wins: 2, realizedPnlUsd: 1.9 });
+      expect(live.jevFailOpen).toEqual({ trades: 1, wins: 0, realizedPnlUsd: -0.1 });
+      expect(live.engineOnly).toEqual({ trades: 1, wins: 1, realizedPnlUsd: 0.2 });
+      expect(live.unattributed).toEqual({ trades: 1, wins: 0, realizedPnlUsd: -0.3 });
+      expect(ev.control.gateVerdicts).toEqual({ accept: 2, reject: 0, engine: 1 });
+      expect(ev.control.meanAcceptedSizeCapPct).toBe(75);
+    });
+
+    it("never mixes live and paper and skips unknown or PnL-less executions", () => {
+      const ev = buildJevEvidence([
+        gate("c1", 1, { mode: "paper" }),
+        exec("c1", 2, { mode: "paper", status: "paper", action: "swap", pnlUsd: 2 }),
+        gate("c2", 3),
+        exec("c2", 4, { status: "unknown", action: "swap", pnlUsd: 9 }),
+        exec("c2", 5, { action: "swap" }),
+        exec("c2", 6, { action: "swap", pnlUsd: Number.NaN }),
+      ]) as unknown as Ev;
+      expect(ev.attribution.paper.jevAccepted.realizedPnlUsd).toBe(2);
+      expect(ev.attribution.live.jevAccepted.trades).toBe(0);
+    });
+
+    it("counts vetoes by source and labels them with the counterfactual outcome when one exists", () => {
+      const ev = buildJevEvidence([
+        gate("r1", 1, { aiVerdict: "reject", aiVerdictSource: "live", pass: false }),
+        gate("r2", 2, { aiVerdict: "reject", aiVerdictSource: "screen", pass: false }),
+        gate("r3", 3, { aiVerdict: "reject", aiVerdictSource: "cache", pass: false }),
+        { ts: 10, kind: "counterfactual", cycleId: "r1", cfLabel: "TRUE_HOLD" },
+        { ts: 11, kind: "counterfactual", cycleId: "r2", cfLabel: "FALSE_HOLD" },
+        { ts: 12, kind: "counterfactual", cycleId: "other", cfLabel: "TRUE_HOLD" },
+      ]) as unknown as Ev;
+      expect(ev.control.gateVerdicts.reject).toBe(3);
+      expect(ev.control.rejectionsBySource).toEqual({ live: 1, cache: 1, screen: 1 });
+      expect(ev.control.rejectionOutcomes).toEqual({
+        TRUE_HOLD: 1,
+        FALSE_HOLD: 1,
+        NEUTRAL_HOLD: 0,
+        unlabeled: 1,
+      });
+      expect(ev.control.meanAcceptedSizeCapPct).toBeNull();
+    });
+  });
 });

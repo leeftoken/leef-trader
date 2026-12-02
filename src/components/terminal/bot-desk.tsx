@@ -62,8 +62,8 @@ import { tokenPrice } from "@/lib/market/price-oracle";
 import { aiTask, extractGrowthTargets } from "@/lib/leef/ai-analyst";
 import { executionForRecovery, journal, journalAll, liveExecutionOutcomeMatchesChain, settleUnknownExecution } from "@/lib/leef/journal";
 import { ensureUnknownExecutionJournal } from "@/lib/wallet/recovery-journal";
-import { canConfirmInterruptedSigningNoBroadcast, confirmInterruptedSigningNoBroadcast, liveCapitalBlocked, markConfirmed, markFailed, pendingTxid, tradeAccount, tradeIntent as persistedTradeIntent, tradePhase, tradeStartedAt } from "@/lib/wallet/trade-cycle";
-import { assetDelta, waitForTransaction, type ReconcileResult } from "@/lib/wallet/reconcile";
+import { canConfirmInterruptedSigningNoBroadcast, confirmInterruptedSigningNoBroadcast, liveCapitalBlocked, markConfirmed, markFailed, markNeverExecuted, pendingTxid, tradeAccount, tradeIntent as persistedTradeIntent, tradePhase, tradeStartedAt } from "@/lib/wallet/trade-cycle";
+import { assetDelta, verifyTransactionAbsence, waitForTransaction, type AbsenceVerdict, type ReconcileResult } from "@/lib/wallet/reconcile";
 import { assessUnknownExecution } from "@/lib/wallet/recovery";
 import { metaOf } from "@/lib/wallet/tokens";
 import { swapFlow } from "@/lib/market/swap-flow";
@@ -113,6 +113,8 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
   const [recoveryResult, setRecoveryResult] = useState<ReconcileResult | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [confirmNoBroadcast, setConfirmNoBroadcast] = useState(false);
+  const [absence, setAbsence] = useState<AbsenceVerdict | null>(null);
+  const [confirmAbsent, setConfirmAbsent] = useState(false);
   const unresolvedTxid = pendingTxid();
   const unresolvedPhase = tradePhase();
   const interruptedAccount = tradeAccount();
@@ -140,7 +142,21 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
         return;
       }
       if (result.status !== "confirmed") {
-        setRecoveryNotice("The chain has not provided enough transfer evidence yet. The live capital lock remains in place.");
+        // "Not found" is not the same as "not indexed yet": once the tx's
+        // expiry window has passed, independent indexers can prove it never
+        // landed. Read-only; releasing still needs the user's explicit click.
+        const verdict = await verifyTransactionAbsence(unresolvedTxid, tradeStartedAt());
+        setAbsence(verdict);
+        setConfirmAbsent(false);
+        if (verdict.status === "absent") {
+          setRecoveryNotice(`This transaction is not on-chain: ${verdict.hosts.length} independent history nodes checked past its expiry window and none has it. It can no longer execute. Confirm below to release the live capital lock.`);
+        } else if (verdict.status === "too_early") {
+          setRecoveryNotice(`The chain has no record of this transaction yet, but it could still land until its expiry window closes. Check again after ${new Date(verdict.eligibleAtMs).toLocaleString()}. The live capital lock remains in place.`);
+        } else if (verdict.status === "unverified") {
+          setRecoveryNotice(`${verdict.reason} The live capital lock remains in place.`);
+        } else {
+          setRecoveryNotice("The chain has not provided enough transfer evidence yet. The live capital lock remains in place.");
+        }
         return;
       }
 
@@ -229,6 +245,26 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
     } finally {
       setRecoveryBusy(false);
     }
+  }
+
+  function releaseNeverExecuted() {
+    if (!unresolvedTxid || absence?.status !== "absent") return;
+    const released = markNeverExecuted(unresolvedTxid, { witnesses: absence.hosts, userConfirmed: true });
+    setConfirmAbsent(false);
+    if (!released) {
+      setRecoveryNotice("The lock could not be released safely (it is too recent or the evidence is incomplete). It remains in place.");
+      return;
+    }
+    journal({
+      kind: "decision",
+      decision: "error",
+      mode: "live",
+      txid: unresolvedTxid,
+      reason: `Transaction ${unresolvedTxid.slice(0, 12)}… never executed: absent on ${absence.hosts.join(", ")} after its expiry window. Capital lock released by user confirmation; no fill was booked.`,
+    });
+    setAbsence(null);
+    const resumed = resumeBotAfterVerifiedSettlement(account);
+    setRecoveryNotice(`Released: the transaction never executed on-chain, so no funds moved and no fill was booked.${resumed ? " Your previous bot session has resumed." : " Start with a small test clip and verify its settlement."}`);
   }
 
   const liveReady = mode === "live" && (hasSecret() || hasWalletSession());
@@ -450,6 +486,16 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
                 </p>
               )}
               {unresolvedTxid && (
+                <a
+                  className="mt-2 inline-flex text-xs font-medium underline underline-offset-4"
+                  href={`https://waxblock.io/transaction/${encodeURIComponent(unresolvedTxid)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  View transaction on waxblock.io
+                </a>
+              )}
+              {unresolvedTxid && (
                 <p className="mt-2 break-all rounded border border-border/60 bg-background/70 p-2 font-mono text-[11px] text-muted-foreground select-all">
                   {unresolvedTxid}
                 </p>
@@ -496,6 +542,28 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
               </Button>
             )}
           </div>
+          {unresolvedTxid && absence?.status === "absent" && (
+            <div className="mt-3 space-y-2 rounded-md border border-amber-500/30 bg-background/70 p-3">
+              <p className="text-xs font-medium">Verified: this transaction never executed</p>
+              <p className="text-xs text-muted-foreground">
+                Absent on {absence.hosts.join(" and ")}, indexed through {new Date(absence.indexedThroughMs).toLocaleString()} — past the transaction&apos;s maximum lifetime, so it can never land on-chain. No funds moved.
+              </p>
+              {!confirmAbsent ? (
+                <Button type="button" size="sm" variant="outline" onClick={() => setConfirmAbsent(true)}>
+                  Release capital lock
+                </Button>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" variant="outline" onClick={() => setConfirmAbsent(false)}>
+                    Cancel
+                  </Button>
+                  <Button type="button" size="sm" variant="destructive" onClick={releaseNeverExecuted}>
+                    Confirm: it never executed · release lock
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
           {recoveryResult && (
             <div className="mt-3 rounded-md border border-border/60 bg-background/70 p-3">
               <div className="text-xs font-medium">

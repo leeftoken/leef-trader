@@ -18,6 +18,7 @@ import { fetchJson } from "@/lib/fetchJson";
 import { getTransactionStatus } from "./chain";
 import { historyPool } from "@/lib/wax/provider-pool";
 import { parseAsset } from "./tokens";
+import { MAX_TX_LIFETIME_MS, MIN_ABSENCE_WITNESSES, TX_ABSENCE_SAFETY_MARGIN_MS } from "./tx-expiry";
 
 export type TxTransfer = {
   contract: string;
@@ -296,4 +297,173 @@ export async function reconcileTransfersLater(
     delayMs,
     budgetMs: Math.max(1_200, budgetMs),
   });
+}
+
+/* ------------------------------------------------------------------------ *
+ * Absence verification (expired / never-executed transactions)
+ *
+ * Hyperion answers a lookup for a txid it has never seen with
+ *   { executed: false, trx_id, lib, last_indexed_block, last_indexed_block_time }
+ * and NO `actions`. parseHyperionTransfers() deliberately returns null for
+ * that shape ("keep polling"), which is right while a fresh tx may still be
+ * indexing — but it left a tx that never landed (broadcast dropped, expired,
+ * rejected by a node) locked forever, because nothing ever turned "not found"
+ * into a verdict. This section does that, strictly read-only and only when
+ * the transaction can no longer be included in a block.
+ * ------------------------------------------------------------------------ */
+
+export type HyperionAbsence = {
+  /** Last block the indexer has processed. */
+  lastIndexedBlock: number;
+  /** Chain time (ms epoch) of that block — the indexer has seen everything before it. */
+  indexedThroughMs: number;
+  lib: number;
+};
+
+/**
+ * Pure: recognise Hyperion's "transaction not found" answer for exactly this
+ * txid. Returns null for anything else (found, errors, wrong txid, no index
+ * progress information) so absence is never inferred from a bad response.
+ */
+export function parseHyperionAbsence(txid: string, raw: unknown): HyperionAbsence | null {
+  if (!raw || typeof raw !== "object") return null;
+  const root = raw as {
+    executed?: unknown;
+    trx_id?: unknown;
+    actions?: unknown;
+    lib?: unknown;
+    last_indexed_block?: unknown;
+    last_indexed_block_time?: unknown;
+  };
+  if (root.executed !== false) return null;
+  if (typeof root.trx_id !== "string" || root.trx_id.toLowerCase() !== txid.toLowerCase()) return null;
+  if (root.actions !== undefined && !(Array.isArray(root.actions) && root.actions.length === 0)) return null;
+  const lib = Number(root.lib);
+  const lastIndexedBlock = Number(root.last_indexed_block);
+  if (!Number.isFinite(lib) || lib <= 0 || !Number.isFinite(lastIndexedBlock) || lastIndexedBlock <= 0) return null;
+  if (typeof root.last_indexed_block_time !== "string") return null;
+  // Hyperion prints UTC without a zone suffix.
+  const stamp = /(?:Z|[+-]\d\d:?\d\d)$/.test(root.last_indexed_block_time)
+    ? root.last_indexed_block_time
+    : `${root.last_indexed_block_time}Z`;
+  const indexedThroughMs = Date.parse(stamp);
+  if (!Number.isFinite(indexedThroughMs)) return null;
+  return { lastIndexedBlock, indexedThroughMs, lib };
+}
+
+export type AbsenceObservation = {
+  host: string;
+  /** "present": the host knows the tx (any actions). "absent": clean not-found. null: error/unusable. */
+  result: "present" | "absent" | null;
+  absence?: HyperionAbsence;
+};
+
+export type AbsenceVerdict =
+  | {
+      status: "absent";
+      txid: string;
+      hosts: string[];
+      /** Chain time every witness had indexed through. */
+      indexedThroughMs: number;
+      eligibleAtMs: number;
+    }
+  | { status: "too_early"; txid: string; eligibleAtMs: number }
+  | { status: "present"; txid: string }
+  | { status: "unverified"; txid: string; reason: string };
+
+/** Earliest chain time at which a lock stamped at `sinceMs` can be judged. */
+export function absenceEligibleAtMs(sinceMs: number): number {
+  return sinceMs + MAX_TX_LIFETIME_MS + TX_ABSENCE_SAFETY_MARGIN_MS;
+}
+
+/**
+ * Pure verdict. "absent" requires ALL of:
+ *  - no host reports the tx (any "present" -> normal reconciliation applies);
+ *  - at least MIN_ABSENCE_WITNESSES distinct hosts return a clean not-found;
+ *  - every counted witness has indexed chain time past
+ *    since + max tx lifetime + safety margin (so the tx can no longer land,
+ *    and anything that did land is far behind LIB and would be indexed);
+ *  - the browser clock agrees with chain time (otherwise `since` is not
+ *    comparable with the indexers' chain time).
+ */
+export function absenceVerdict(
+  txid: string,
+  sinceMs: number,
+  nowMs: number,
+  observations: AbsenceObservation[],
+): AbsenceVerdict {
+  if (!Number.isFinite(sinceMs) || sinceMs <= 0) {
+    return { status: "unverified", txid, reason: "The lock has no valid start time, so expiry cannot be proven." };
+  }
+  if (observations.some((o) => o.result === "present")) return { status: "present", txid };
+
+  const eligibleAtMs = absenceEligibleAtMs(sinceMs);
+  if (nowMs < eligibleAtMs) return { status: "too_early", txid, eligibleAtMs };
+
+  const witnesses = new Map<string, HyperionAbsence>();
+  for (const o of observations) {
+    if (o.result !== "absent" || !o.absence) continue;
+    if (o.absence.indexedThroughMs < eligibleAtMs) continue;
+    witnesses.set(o.host.toLowerCase(), o.absence);
+  }
+  if (witnesses.size < MIN_ABSENCE_WITNESSES) {
+    return {
+      status: "unverified",
+      txid,
+      reason: `Only ${witnesses.size} of the required ${MIN_ABSENCE_WITNESSES} independent history nodes confirmed this transaction is absent after its expiry window.`,
+    };
+  }
+  const indexedThroughMs = Math.min(...[...witnesses.values()].map((w) => w.indexedThroughMs));
+  if (Math.abs(nowMs - indexedThroughMs) > TX_ABSENCE_SAFETY_MARGIN_MS) {
+    return {
+      status: "unverified",
+      txid,
+      reason: "Your device clock and the chain/indexer time disagree by more than 15 minutes, so the expiry window cannot be trusted.",
+    };
+  }
+  return { status: "absent", txid, hosts: [...witnesses.keys()], indexedThroughMs, eligibleAtMs };
+}
+
+/**
+ * Read-only: ask several independent Hyperion hosts whether `txid` exists and
+ * judge whether it provably never executed. Never retries or broadcasts.
+ */
+export async function verifyTransactionAbsence(
+  txid: string,
+  sinceMs: number,
+  opts?: { maxHosts?: number; now?: () => number },
+): Promise<AbsenceVerdict> {
+  const hosts = historyPool
+    .health()
+    .filter((e) => e.status !== "disabled")
+    .slice(0, Math.max(MIN_ABSENCE_WITNESSES, opts?.maxHosts ?? 5));
+  const observations = await Promise.all(
+    hosts.map(async (e): Promise<AbsenceObservation> => {
+      let host = e.url;
+      try {
+        host = new URL(e.url).hostname;
+      } catch {
+        /* keep raw url */
+      }
+      try {
+        const raw = await fetchJson(
+          `${e.url}/v2/history/get_transaction?id=${encodeURIComponent(txid)}`,
+          {
+            timeoutMs: 6_000,
+            priority: "high",
+            context: { operation: "Hyperion tx absence check", endpoint: `${e.url}/v2/history/get_transaction`, params: { id: txid } },
+          },
+        );
+        const absence = parseHyperionAbsence(txid, raw);
+        if (absence) return { host, result: "absent", absence };
+        const found = parseHyperionTransfers(raw);
+        const rows = (raw as { actions?: unknown } | null)?.actions;
+        if (found || (Array.isArray(rows) && rows.length > 0)) return { host, result: "present" };
+        return { host, result: null };
+      } catch {
+        return { host, result: null };
+      }
+    }),
+  );
+  return absenceVerdict(txid, sinceMs, (opts?.now ?? Date.now)(), observations);
 }

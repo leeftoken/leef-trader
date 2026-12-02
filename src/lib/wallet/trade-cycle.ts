@@ -9,6 +9,8 @@
  *
  * Paper mode never takes the capital lock.
  */
+import { MIN_ABSENCE_LOCK_AGE_MS, MIN_ABSENCE_WITNESSES } from "./tx-expiry";
+
 export type TradePhase =
   | "idle"
   | "preparing"
@@ -377,6 +379,31 @@ export function markFailed(txid: string): void {
   persistLock(lock);
 }
 
+/**
+ * Release a lock whose transaction provably NEVER executed: its expiry window
+ * has fully passed and independent history indexers all confirmed it absent.
+ * Defence in depth — this re-checks the lock itself, not just the caller:
+ *  - only the exact locked txid, in a broadcast/reconciling/unknown phase;
+ *  - the lock must be older than max tx lifetime + safety margin;
+ *  - at least MIN_ABSENCE_WITNESSES distinct witnesses must be supplied;
+ *  - the caller must pass an explicit user confirmation.
+ * Returns false (lock untouched) otherwise.
+ */
+export function markNeverExecuted(
+  txid: string,
+  evidence: { witnesses: string[]; userConfirmed: boolean; nowMs?: number },
+): boolean {
+  if (!canSettleLock(txid)) return false;
+  if (evidence.userConfirmed !== true) return false;
+  const distinct = new Set(evidence.witnesses.map((w) => w.trim().toLowerCase()).filter(Boolean));
+  if (distinct.size < MIN_ABSENCE_WITNESSES) return false;
+  const now = evidence.nowMs ?? Date.now();
+  if (!Number.isFinite(lock.since) || lock.since <= 0 || now - lock.since < MIN_ABSENCE_LOCK_AGE_MS) return false;
+  lock = { phase: "idle", since: now };
+  persistLock(lock);
+  return true;
+}
+
 /** Capital may have moved. Do not retry. Keep the txid. */
 export function markUnknown(txid: string): void {
   // Only a bot-owned signing/broadcast cycle may hold the bot capital lock.
@@ -392,7 +419,10 @@ export function markUnknown(txid: string): void {
     txid,
     ...(lock.account ? { account: lock.account } : {}),
     ...(lock.intent ? { intent: lock.intent } : {}),
-    since: Date.now(),
+    // Re-marking the SAME unknown tx (every read-only recovery poll does this)
+    // must not restart its age: expiry-based release measures from the first
+    // time the lock was taken, otherwise a reload or poll would reset it forever.
+    since: lock.phase === "unknown" && lock.txid === txid && lock.since > 0 ? lock.since : Date.now(),
   };
   persistLock(lock);
 }

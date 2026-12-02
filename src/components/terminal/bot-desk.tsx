@@ -62,8 +62,9 @@ import { tokenPrice } from "@/lib/market/price-oracle";
 import { aiTask, extractGrowthTargets } from "@/lib/leef/ai-analyst";
 import { executionForRecovery, journal, journalAll, liveExecutionOutcomeMatchesChain, settleUnknownExecution } from "@/lib/leef/journal";
 import { ensureUnknownExecutionJournal } from "@/lib/wallet/recovery-journal";
-import { canConfirmInterruptedSigningNoBroadcast, confirmInterruptedSigningNoBroadcast, liveCapitalBlocked, markConfirmed, markFailed, markNeverExecuted, pendingTxid, tradeAccount, tradeIntent as persistedTradeIntent, tradePhase, tradeStartedAt } from "@/lib/wallet/trade-cycle";
-import { assetDelta, verifyTransactionAbsence, waitForTransaction, type AbsenceVerdict, type ReconcileResult } from "@/lib/wallet/reconcile";
+import { canConfirmInterruptedSigningNoBroadcast, confirmInterruptedSigningNoBroadcast, liveCapitalBlocked, markConfirmed, markFailed, pendingTxid, tradeAccount, tradeIntent as persistedTradeIntent, tradePhase, tradeStartedAt } from "@/lib/wallet/trade-cycle";
+import { assetDelta, waitForTransaction, type ReconcileResult } from "@/lib/wallet/reconcile";
+import { autoClearExpiredAbsent, forceClearLockWithJournal } from "@/lib/wallet/expiry-recovery";
 import { assessUnknownExecution } from "@/lib/wallet/recovery";
 import { metaOf } from "@/lib/wallet/tokens";
 import { swapFlow } from "@/lib/market/swap-flow";
@@ -113,8 +114,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
   const [recoveryResult, setRecoveryResult] = useState<ReconcileResult | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [confirmNoBroadcast, setConfirmNoBroadcast] = useState(false);
-  const [absence, setAbsence] = useState<AbsenceVerdict | null>(null);
-  const [confirmAbsent, setConfirmAbsent] = useState(false);
+  const [confirmForceClear, setConfirmForceClear] = useState(false);
   const unresolvedTxid = pendingTxid();
   const unresolvedPhase = tradePhase();
   const interruptedAccount = tradeAccount();
@@ -142,20 +142,22 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
         return;
       }
       if (result.status !== "confirmed") {
-        // "Not found" is not the same as "not indexed yet": once the tx's
-        // expiry window has passed, independent indexers can prove it never
-        // landed. Read-only; releasing still needs the user's explicit click.
-        const verdict = await verifyTransactionAbsence(unresolvedTxid, tradeStartedAt());
-        setAbsence(verdict);
-        setConfirmAbsent(false);
-        if (verdict.status === "absent") {
-          setRecoveryNotice(`This transaction is not on-chain: ${verdict.hosts.length} independent history nodes checked past its expiry window and none has it. It can no longer execute. Confirm below to release the live capital lock.`);
-        } else if (verdict.status === "too_early") {
-          setRecoveryNotice(`The chain has no record of this transaction yet, but it could still land until its expiry window closes. Check again after ${new Date(verdict.eligibleAtMs).toLocaleString()}. The live capital lock remains in place.`);
-        } else if (verdict.status === "unverified") {
-          setRecoveryNotice(`${verdict.reason} The live capital lock remains in place.`);
+        // "Not found" is not "not indexed yet": once the tx's real expiry
+        // (+ indexer buffer) has passed and independent indexers confirm it is
+        // absent, it can never land. Clear the lock automatically. Read-only.
+        const cleared = await autoClearExpiredAbsent(unresolvedTxid);
+        if (cleared.cleared) {
+          const resumed = resumeBotAfterVerifiedSettlement(account);
+          setRecoveryNotice(`This transaction expired without ever landing on-chain (absent on ${cleared.hosts.join(" and ")}). The live capital lock has been cleared automatically; no fill was booked.${resumed ? " Your previous bot session has resumed." : ""}`);
+          return;
+        }
+        const verdict = cleared.verdict;
+        if (verdict?.status === "too_early") {
+          setRecoveryNotice(`The chain has no record of this transaction yet, but it could still land until it expires (about ${new Date(verdict.eligibleAtMs).toLocaleTimeString()}). It will clear automatically afterwards. Use Force clear lock if you have already checked waxblock.io.`);
+        } else if (verdict?.status === "unverified") {
+          setRecoveryNotice(`${verdict.reason} The lock remains in place; use Force clear lock if you have already checked waxblock.io.`);
         } else {
-          setRecoveryNotice("The chain has not provided enough transfer evidence yet. The live capital lock remains in place.");
+          setRecoveryNotice("The chain has not provided enough transfer evidence yet. The live capital lock remains in place; use Force clear lock if you have already checked waxblock.io.");
         }
         return;
       }
@@ -247,24 +249,15 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
     }
   }
 
-  function releaseNeverExecuted() {
-    if (!unresolvedTxid || absence?.status !== "absent") return;
-    const released = markNeverExecuted(unresolvedTxid, { witnesses: absence.hosts, userConfirmed: true });
-    setConfirmAbsent(false);
-    if (!released) {
-      setRecoveryNotice("The lock could not be released safely (it is too recent or the evidence is incomplete). It remains in place.");
+  function forceClear() {
+    const cleared = forceClearLockWithJournal();
+    setConfirmForceClear(false);
+    if (!cleared) {
+      setRecoveryNotice("There was no clearable lock to release.");
       return;
     }
-    journal({
-      kind: "decision",
-      decision: "error",
-      mode: "live",
-      txid: unresolvedTxid,
-      reason: `Transaction ${unresolvedTxid.slice(0, 12)}… never executed: absent on ${absence.hosts.join(", ")} after its expiry window. Capital lock released by user confirmation; no fill was booked.`,
-    });
-    setAbsence(null);
-    const resumed = resumeBotAfterVerifiedSettlement(account);
-    setRecoveryNotice(`Released: the transaction never executed on-chain, so no funds moved and no fill was booked.${resumed ? " Your previous bot session has resumed." : " Start with a small test clip and verify its settlement."}`);
+    const resumed = resumeBotAfterVerifiedSettlement(cleared.account ?? account ?? "");
+    setRecoveryNotice(`Live capital lock force-cleared (manual override recorded in the journal).${resumed ? " Your previous bot session has resumed." : " Start with a small test clip and verify its settlement."} If this transaction did execute, its fill was not booked — check waxblock.io.`);
   }
 
   const liveReady = mode === "live" && (hasSecret() || hasWalletSession());
@@ -423,7 +416,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
                   {recoveryAccount && (
                     <a
                       className="inline-flex text-xs font-medium underline underline-offset-4"
-                      href={`https://wax.bloks.io/account/${encodeURIComponent(recoveryAccount)}`}
+                      href={`https://waxblock.io/account/${encodeURIComponent(recoveryAccount)}`}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -542,28 +535,30 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
               </Button>
             )}
           </div>
-          {unresolvedTxid && absence?.status === "absent" && (
-            <div className="mt-3 space-y-2 rounded-md border border-amber-500/30 bg-background/70 p-3">
-              <p className="text-xs font-medium">Verified: this transaction never executed</p>
-              <p className="text-xs text-muted-foreground">
-                Absent on {absence.hosts.join(" and ")}, indexed through {new Date(absence.indexedThroughMs).toLocaleString()} — past the transaction&apos;s maximum lifetime, so it can never land on-chain. No funds moved.
-              </p>
-              {!confirmAbsent ? (
-                <Button type="button" size="sm" variant="outline" onClick={() => setConfirmAbsent(true)}>
-                  Release capital lock
-                </Button>
-              ) : (
+          <div className="mt-3 space-y-2 rounded-md border border-border/60 bg-background/70 p-3">
+            <p className="text-xs text-muted-foreground">
+              Indexers slow, rate-limited or disagreeing? Open the transaction{recoveryAccount ? ` or ${recoveryAccount}'s history` : ""} on waxblock.io. If no trade landed (or you accept the risk), you can force-clear this lock yourself.
+            </p>
+            {!confirmForceClear ? (
+              <Button type="button" size="sm" variant="outline" onClick={() => setConfirmForceClear(true)}>
+                Force clear lock (I checked waxblock.io)
+              </Button>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-amber-600">
+                  This releases the live capital lock without indexer proof and is recorded as a manual override. If the transaction did execute, its fill will not be booked and the bot may trade on a stale position. Continue only if waxblock.io shows no trade for this signing attempt.
+                </p>
                 <div className="flex flex-wrap gap-2">
-                  <Button type="button" size="sm" variant="outline" onClick={() => setConfirmAbsent(false)}>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setConfirmForceClear(false)}>
                     Cancel
                   </Button>
-                  <Button type="button" size="sm" variant="destructive" onClick={releaseNeverExecuted}>
-                    Confirm: it never executed · release lock
+                  <Button type="button" size="sm" variant="destructive" onClick={forceClear}>
+                    Yes, force clear lock
                   </Button>
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
+          </div>
           {recoveryResult && (
             <div className="mt-3 rounded-md border border-border/60 bg-background/70 p-3">
               <div className="text-xs font-medium">

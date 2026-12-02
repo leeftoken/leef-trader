@@ -9,7 +9,7 @@
  *
  * Paper mode never takes the capital lock.
  */
-import { MIN_ABSENCE_LOCK_AGE_MS, MIN_ABSENCE_WITNESSES } from "./tx-expiry";
+import { absenceEligibleAtMs, MIN_ABSENCE_WITNESSES } from "./tx-expiry";
 
 export type TradePhase =
   | "idle"
@@ -102,6 +102,11 @@ type Lock = {
   account?: string;
   intent?: BotTradeIntent;
   since: number;
+  /**
+   * Real on-chain expiration (ms epoch) of the signed transaction, when the
+   * signer knew it. After it passes (+ indexer buffer) the tx can no longer land.
+   */
+  expiresAt?: number;
   /** Why a txid-less blocked lock exists; corrupt storage is never user-clearable. */
   blockedCause?: "interrupted-signing" | "corrupt-storage";
 };
@@ -183,6 +188,14 @@ function savedIntent(saved: Partial<Lock>): Pick<Lock, "intent"> {
   return intent ? { intent } : {};
 }
 
+function savedExpiry(saved: Partial<Lock>): Pick<Lock, "expiresAt"> {
+  const at = saved.expiresAt;
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? { expiresAt: at } : {};
+}
+
+const carryExpiry = (l: Lock): Pick<Lock, "expiresAt"> =>
+  l.expiresAt != null ? { expiresAt: l.expiresAt } : {};
+
 export const TRADE_CYCLE_STORAGE_KEY = "leef-live-capital-lock-v1";
 
 function readSavedLock(): Lock {
@@ -200,6 +213,7 @@ function readSavedLock(): Lock {
         txid: saved.txid,
         ...(typeof saved.account === "string" && saved.account ? { account: saved.account } : {}),
         ...savedIntent(saved),
+        ...savedExpiry(saved),
         since: saved.since,
       };
     }
@@ -212,6 +226,7 @@ function readSavedLock(): Lock {
       phase: "blocked",
       ...(typeof saved.account === "string" && saved.account ? { account: saved.account } : {}),
       ...savedIntent(saved),
+      ...savedExpiry(saved),
       since: saved.since,
       blockedCause,
     };
@@ -323,7 +338,8 @@ export function markBroadcast(txid: string): void {
     txid,
     ...(lock.account ? { account: lock.account } : {}),
     ...(lock.intent ? { intent: lock.intent } : {}),
-    since: Date.now(),
+    ...carryExpiry(lock),
+    since: lock.phase === "broadcasted" && lock.txid === txid ? lock.since : Date.now(),
   };
   persistLock(lock);
 }
@@ -335,6 +351,7 @@ export function markInterruptedSigning(): void {
     phase: "blocked",
     ...(lock.account ? { account: lock.account } : {}),
     ...(lock.intent ? { intent: lock.intent } : {}),
+    ...carryExpiry(lock),
     since: lock.since,
     blockedCause: "interrupted-signing",
   };
@@ -352,7 +369,8 @@ export function markReconciling(txid: string): void {
     txid,
     ...(lock.account ? { account: lock.account } : {}),
     ...(lock.intent ? { intent: lock.intent } : {}),
-    since: Date.now(),
+    ...carryExpiry(lock),
+    since: lock.phase === "reconciling" && lock.txid === txid ? lock.since : Date.now(),
   };
   persistLock(lock);
 }
@@ -380,28 +398,89 @@ export function markFailed(txid: string): void {
 }
 
 /**
- * Release a lock whose transaction provably NEVER executed: its expiry window
- * has fully passed and independent history indexers all confirmed it absent.
- * Defence in depth — this re-checks the lock itself, not just the caller:
+ * Record the REAL on-chain expiration (ms epoch) of the transaction about to
+ * be signed/broadcast. Call before markBroadcast/markUnknown; ignored unless
+ * a bot-owned lock exists.
+ */
+export function noteTxExpiry(expiresAtMs: number): void {
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return;
+  if (lock.phase !== "signing" && lock.phase !== "broadcasted" && lock.phase !== "reconciling" && lock.phase !== "unknown") return;
+  lock = { ...lock, expiresAt: expiresAtMs };
+  persistLock(lock);
+}
+
+/** Recorded real tx expiration of the current lock, if known. */
+export function tradeExpiresAt(): number | undefined {
+  return lock.expiresAt;
+}
+
+/**
+ * Earliest time (ms epoch) at which the current txid lock may be auto-cleared
+ * on proof of absence: real expiry (or since + 120s fallback) + indexer buffer.
+ */
+export function releaseEligibleAtMs(): number | undefined {
+  if (!lock.txid || !Number.isFinite(lock.since) || lock.since <= 0) return undefined;
+  return absenceEligibleAtMs(lock.since, lock.expiresAt);
+}
+
+/**
+ * Release a lock whose transaction provably NEVER executed: its expiry (plus
+ * the indexer buffer) has passed and independent history indexers all confirmed
+ * it absent. Automatic — no click needed. Defence in depth: re-checks the lock
+ * itself, not just the caller:
  *  - only the exact locked txid, in a broadcast/reconciling/unknown phase;
- *  - the lock must be older than max tx lifetime + safety margin;
- *  - at least MIN_ABSENCE_WITNESSES distinct witnesses must be supplied;
- *  - the caller must pass an explicit user confirmation.
- * Returns false (lock untouched) otherwise.
+ *  - now must be past the lock's own expiry + buffer;
+ *  - at least MIN_ABSENCE_WITNESSES distinct witnesses must be supplied.
  */
 export function markNeverExecuted(
   txid: string,
-  evidence: { witnesses: string[]; userConfirmed: boolean; nowMs?: number },
+  evidence: { witnesses: string[]; nowMs?: number },
 ): boolean {
   if (!canSettleLock(txid)) return false;
-  if (evidence.userConfirmed !== true) return false;
   const distinct = new Set(evidence.witnesses.map((w) => w.trim().toLowerCase()).filter(Boolean));
   if (distinct.size < MIN_ABSENCE_WITNESSES) return false;
   const now = evidence.nowMs ?? Date.now();
-  if (!Number.isFinite(lock.since) || lock.since <= 0 || now - lock.since < MIN_ABSENCE_LOCK_AGE_MS) return false;
+  const eligibleAt = releaseEligibleAtMs();
+  if (eligibleAt == null || now < eligibleAt) return false;
   lock = { phase: "idle", since: now };
   persistLock(lock);
   return true;
+}
+
+export type ClearedLock = {
+  phase: TradePhase;
+  txid?: string;
+  account?: string;
+  since: number;
+  expiresAt?: number;
+};
+
+/**
+ * Manual escape hatch: the owner checked an explorer and wants the lock gone,
+ * even when indexers are slow, rate-limited or disagree. Requires explicit
+ * confirmation. Clears broadcast/reconciling/unknown locks and txid-less
+ * blocked locks (including corrupt storage). Never touches an active signing
+ * prompt or an idle lock. Returns the cleared lock for the override journal
+ * entry, or null when nothing was cleared.
+ */
+export function forceClearLock(opts: { confirmed: boolean }): ClearedLock | null {
+  if (opts.confirmed !== true) return null;
+  if (
+    lock.phase !== "broadcasted" &&
+    lock.phase !== "reconciling" &&
+    lock.phase !== "unknown" &&
+    lock.phase !== "blocked"
+  ) return null;
+  const cleared: ClearedLock = {
+    phase: lock.phase,
+    ...(lock.txid ? { txid: lock.txid } : {}),
+    ...(lock.account ? { account: lock.account } : {}),
+    since: lock.since,
+    ...(lock.expiresAt != null ? { expiresAt: lock.expiresAt } : {}),
+  };
+  lock = { phase: "idle", since: Date.now() };
+  persistLock(lock);
+  return cleared;
 }
 
 /** Capital may have moved. Do not retry. Keep the txid. */
@@ -419,10 +498,11 @@ export function markUnknown(txid: string): void {
     txid,
     ...(lock.account ? { account: lock.account } : {}),
     ...(lock.intent ? { intent: lock.intent } : {}),
+    ...carryExpiry(lock),
     // Re-marking the SAME unknown tx (every read-only recovery poll does this)
     // must not restart its age: expiry-based release measures from the first
     // time the lock was taken, otherwise a reload or poll would reset it forever.
-    since: lock.phase === "unknown" && lock.txid === txid && lock.since > 0 ? lock.since : Date.now(),
+    since: lock.txid === txid && lock.since > 0 ? lock.since : Date.now(),
   };
   persistLock(lock);
 }

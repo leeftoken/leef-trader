@@ -3,21 +3,58 @@
  * absence verifier.
  *
  * A WAX transaction can only be included in a block before its own
- * `expiration`, and mainnet caps that at `max_transaction_lifetime`
- * (3600s). The bot builds, signs and only then stamps the lock, so a lock
- * older than lifetime + margin belongs to a transaction that can no longer
- * land in any future block.
+ * `expiration`. leef-trader's own signer uses SESSION_KEY_EXPIRE_SECONDS and
+ * Cloud Wallet / Anchor sessions use the wallet SDK default (~120s), so a
+ * dropped broadcast is provably dead within a few minutes — not an hour.
  */
-export const MAX_TX_LIFETIME_MS = 60 * 60_000;
+
+/** Expiry the session-key signer stamps on every transaction (sign.ts). */
+export const SESSION_KEY_EXPIRE_SECONDS = 90;
+
+/** Fallback expiry window when a lock has no recorded expiresAt (wallet SDK default). */
+export const FALLBACK_TX_EXPIRY_MS = 120_000;
 
 /**
- * Extra margin on top of the max lifetime. Covers LIB lag (~3 min), history
- * indexer lag and small browser/chain clock skew.
+ * Buffer after expiry before absence counts: lets the final blocks reach the
+ * history indexers. 120s fallback expiry + 60s buffer = the 3 minute floor.
  */
-export const TX_ABSENCE_SAFETY_MARGIN_MS = 15 * 60_000;
+export const ABSENCE_INDEXER_BUFFER_MS = 60_000;
 
-/** Earliest age of a lock at which "never executed" may even be considered. */
-export const MIN_ABSENCE_LOCK_AGE_MS = MAX_TX_LIFETIME_MS + TX_ABSENCE_SAFETY_MARGIN_MS;
+/** Device clock vs indexer chain time must agree within this to trust a browser-clock `since`. */
+export const CLOCK_TOLERANCE_MS = 10 * 60_000;
 
 /** Independent history indexers that must agree the transaction is absent. */
 export const MIN_ABSENCE_WITNESSES = 2;
+
+/** Ignore a stored expiresAt this far beyond `since` — it is corrupt, use the fallback. */
+const MAX_PLAUSIBLE_EXPIRY_MS = 60 * 60_000;
+
+/**
+ * Effective expiry (ms epoch) of a locked tx: the real recorded expiration
+ * when plausible, otherwise since + FALLBACK_TX_EXPIRY_MS.
+ */
+export function effectiveTxExpiryMs(sinceMs: number, expiresAtMs?: number): number {
+  if (
+    typeof expiresAtMs === "number" &&
+    Number.isFinite(expiresAtMs) &&
+    expiresAtMs > 0 &&
+    expiresAtMs <= sinceMs + MAX_PLAUSIBLE_EXPIRY_MS
+  ) {
+    return expiresAtMs;
+  }
+  return sinceMs + FALLBACK_TX_EXPIRY_MS;
+}
+
+/** Earliest time absence from the indexers may be treated as "never executed". */
+export function absenceEligibleAtMs(sinceMs: number, expiresAtMs?: number): number {
+  return effectiveTxExpiryMs(sinceMs, expiresAtMs) + ABSENCE_INDEXER_BUFFER_MS;
+}
+
+/** Parse a chain time like "2026-12-02T03:00:00" (UTC, no zone) to ms epoch. */
+export function parseChainTimeMs(value: unknown): number | undefined {
+  const text = typeof value === "string" ? value : value != null ? String(value) : "";
+  if (!text) return undefined;
+  const stamped = /(?:Z|[+-]\d\d:?\d\d)$/.test(text) ? text : `${text}Z`;
+  const ms = Date.parse(stamped);
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}

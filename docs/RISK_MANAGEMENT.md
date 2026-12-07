@@ -54,8 +54,12 @@ is safer.
 
 After broadcast, the loop fetches the transaction from Hyperion and reads the
 **actual** transfers. `confirmed` → positions/P&L use chain truth;
-`failed` → treated as no-trade; `unknown` → **never blind-retried** (the tx
-may still land — the next wallet sync corrects balances).
+`failed` → treated as no-trade and the capital lock releases; `unknown` →
+**never blind-retried**. The router estimate is not the fill. The lock
+stays until chain transfers, a quorum failure, or an expiry absence proof
+settles it, or the operator force-clears it from the bot desk. Wallet sync
+does not clear the lock. See
+[Live capital recovery](./TRADING_ENGINE.md#live-capital-recovery).
 
 ## Emergency stop
 

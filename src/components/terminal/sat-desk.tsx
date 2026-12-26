@@ -8,7 +8,9 @@ import { useTerminal } from "@/store/terminal";
 import {
   SAT_CONTRACT,
   SAT_STAKE_CONTRACT,
-  buildCompoundSatAction,
+  buildCompoundSatActions,
+  claimableSatUnits,
+  formatSatAsset,
   buildSubscribeAction,
   isDeployed,
   lockYearsLeft,
@@ -16,6 +18,7 @@ import {
   readLps,
   readPlans,
   readSatStake,
+  readSatStakeConfig,
   readSplits,
   readSub,
   toEpochSec,
@@ -46,18 +49,35 @@ export function SatDesk() {
   const actor = session ? String(session.actor) : null;
   const sub = useQuery({ queryKey: ["sat", "sub", actor], queryFn: () => readSub(actor!), enabled: on && !!actor });
   const satStake = useQuery({ queryKey: ["sat", "stake", actor], queryFn: () => readSatStake(actor!), enabled: on && !!actor });
+  const satStakeConfig = useQuery({ queryKey: ["sat", "stake-config"], queryFn: readSatStakeConfig, enabled: on && !!actor, staleTime: 30_000 });
   const tierInfo = resolveSatTier({ sub: sub.data, stakeRow: satStake.data });
+  const claimableUnits = claimableSatUnits(satStake.data, satStakeConfig.data);
   const [compounding, setCompounding] = useState(false);
 
   async function compoundSat() {
     if (!session || !actor) return;
-    const action = buildCompoundSatAction({ actor, permission: String(session.permission) });
-    if (!window.confirm(`Compound your pending SAT staking rewards on ${SAT_STAKE_CONTRACT}? Your wallet will ask you to sign.`)) return;
     setCompounding(true); setMsg(null);
     try {
-      const r = await session.transact({ actions: [action] });
+      // Re-read right before signing: claim settles rewards that are not yet
+      // written into pending_rewards, and the restake quantity must match.
+      const [stakeRow, stakeConfig] = await Promise.all([readSatStake(actor), readSatStakeConfig()]);
+      const units = claimableSatUnits(stakeRow, stakeConfig);
+      const actions = buildCompoundSatActions({
+        actor,
+        permission: String(session.permission),
+        claimableUnits: units,
+      });
+      if (actions.length === 0) {
+        setMsg("No claimable SAT rewards to compound.");
+        void satStake.refetch();
+        void satStakeConfig.refetch();
+        return;
+      }
+      if (!window.confirm(`Claim ${formatSatAsset(units)} and restake it on ${SAT_STAKE_CONTRACT}? Your wallet will ask you to sign one transaction.`)) return;
+      const r = await session.transact({ actions });
       setMsg(`Compounded: ${String(r.resolved?.transaction.id ?? "submitted")}`);
       void satStake.refetch();
+      void satStakeConfig.refetch();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : String(e));
     } finally { setCompounding(false); }
@@ -103,7 +123,7 @@ export function SatDesk() {
                 {actor && <span className="text-xs text-muted-foreground">via {tierInfo.via}</span>}
               </div>
               {actor && (
-                <Button size="sm" variant="outline" disabled={!session || compounding} onClick={() => void compoundSat()}>
+                <Button size="sm" variant="outline" disabled={!session || compounding || claimableUnits <= 0n} onClick={() => void compoundSat()}>
                   {compounding ? <Loader2 className="size-3 animate-spin" /> : "1-Click Compound SAT"}
                 </Button>
               )}

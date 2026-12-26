@@ -50,6 +50,11 @@ const ALCOR_AMM_ACTIONS = new Set(["addliquid", "subliquid", "collect", "getrewa
 /** LEEF staking rewarder: `claim { user }` pays the caller's own rewards. */
 export const LEEF_REWARDER = "leefrewarder";
 
+/** SAT staking contract. Regular stakers claim their own rewards here. */
+export const SAT_STAKE_CONTRACT = "smartastake1";
+/** SAT token contract. A restake is a transfer to the staking contract, memo "stake". */
+export const SAT_TOKEN_CONTRACT = "sattoken1111";
+
 /** System contract for resource staking (CPU/NET). Self-stake only. */
 const EOSIO_SYSTEM = "eosio";
 const EOSIO_ACTIONS = new Set(["delegatebw"]);
@@ -193,6 +198,20 @@ function checkTransfer(
     return;
   }
 
+  // SAT restake: sattoken1111 transfer of SAT to smartastake1 with memo "stake".
+  if (to === SAT_STAKE_CONTRACT) {
+    if (action.contract !== SAT_TOKEN_CONTRACT) {
+      fail(`SAT restake must use ${SAT_TOKEN_CONTRACT}, not ${action.contract}`);
+    }
+    if (memo !== "stake") fail('SAT restake memo must be "stake"');
+    if (!/^\d+\.\d{4} SAT$/.test(quantity.trim())) {
+      fail(`SAT restake quantity must be 4 decimals, got "${quantity}"`);
+    }
+    const sat = parseAsset(quantity);
+    if (!sat || !(sat.amount > 0) || sat.symbol !== "SAT") fail(`bad SAT restake quantity "${quantity}"`);
+    return;
+  }
+
   if (!ALLOWED_SWAP_TO.has(to)) {
     fail(`transfers may only go to allowlisted AMMs, not "${to}"`);
   }
@@ -325,6 +344,15 @@ export function assertActionPolicy(
       }
       continue;
     }
+    // SAT staking claim: only for the signing account, and only as the first
+    // half of a compound (claim, then restake the claimed SAT).
+    if (action.contract === SAT_STAKE_CONTRACT) {
+      if (action.name !== "claim") fail(`action ${action.name} on ${SAT_STAKE_CONTRACT} is not allowed`);
+      if (Object.keys(action.plain).join(",") !== "owner") fail("SAT claim takes exactly { owner }");
+      if (String(action.plain.owner ?? "") !== account) fail("SAT claim may only claim for the signing account");
+      continue;
+    }
+
     // LEEF rewarder claim: only for the signing account, no other fields.
     if (action.contract === LEEF_REWARDER) {
       if (action.name !== "claim") fail(`action ${action.name} on ${LEEF_REWARDER} is not allowed`);
@@ -358,6 +386,22 @@ export function assertActionPolicy(
       fail(`only token transfers + AMM liquidity actions are allowed — got ${action.contract}::${action.name}`);
     }
     checkTransfer(action, account, tokens, ctx?.platformFee);
+  }
+
+  // A SAT compound is exactly claim then restake, in that order, and nothing else
+  // may sneak a SAT transfer to the staking contract into an unrelated list.
+  const satClaims = actions.filter((a) => a.contract === SAT_STAKE_CONTRACT && a.name === "claim");
+  const satRestakes = actions.filter(
+    (a) => a.name === "transfer" && String(a.plain.to ?? "") === SAT_STAKE_CONTRACT,
+  );
+  if (satClaims.length || satRestakes.length) {
+    const paired =
+      actions.length === 2 &&
+      satClaims.length === 1 &&
+      satRestakes.length === 1 &&
+      actions[0] === satClaims[0] &&
+      actions[1] === satRestakes[0];
+    if (!paired) fail("SAT compound must be exactly smartastake1::claim followed by the SAT restake transfer");
   }
 
   // Non-arb swap floor: when the caller vouches the economics, the memos'

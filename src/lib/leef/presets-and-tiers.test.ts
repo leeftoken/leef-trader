@@ -6,7 +6,13 @@ import {
   buildFeeAwareGridPreset,
   minFeeAwareGridStepPct,
 } from "./presets";
-import { buildCompoundSatAction, SAT_STAKE_CONTRACT } from "@/lib/sat/contract";
+import {
+  buildCompoundSatActions,
+  claimableSatUnits,
+  formatSatAsset,
+  SAT_STAKE_CONTRACT,
+  SAT_TOKEN_CONTRACT,
+} from "@/lib/sat/contract";
 import { resolveSatTier, SAT_PRO_THRESHOLD, SAT_STAKER_THRESHOLD } from "@/lib/sat/tiers";
 import { assertActionPolicy, ALCOR_SWAP_CONTRACT } from "@/lib/wallet/policy";
 import { packAlcorStake } from "@/lib/wallet/antelope";
@@ -66,11 +72,81 @@ describe("SAT Free / Staker / Pro tiers & 1-click Compound SAT", () => {
     expect(resolveSatTier({ sub: { user: "alice.wam", plan: 2, expires: nowSec - 10 }, nowSec }).tier).toBe("Free");
   });
 
-  it("builds exact smartastake1::compound { account } action", () => {
-    const act = buildCompoundSatAction({ actor: "alice.wam", permission: "active" });
-    expect(act.account).toBe(SAT_STAKE_CONTRACT);
-    expect(act.name).toBe("compound");
-    expect(act.data).toEqual({ account: "alice.wam" });
+  it("builds the 2-action claim + transfer(memo: stake) bundle for regular stakers", () => {
+    const acts = buildCompoundSatActions({
+      actor: "alice.wam",
+      permission: "active",
+      claimableUnits: 123_456n,
+    });
+    expect(acts).toHaveLength(2);
+    expect(acts[0]).toEqual({
+      account: SAT_STAKE_CONTRACT,
+      name: "claim",
+      authorization: [{ actor: "alice.wam", permission: "active" }],
+      data: { owner: "alice.wam" },
+    });
+    expect(acts[1]).toEqual({
+      account: SAT_TOKEN_CONTRACT,
+      name: "transfer",
+      authorization: [{ actor: "alice.wam", permission: "active" }],
+      data: {
+        from: "alice.wam",
+        to: SAT_STAKE_CONTRACT,
+        quantity: "12.3456 SAT",
+        memo: "stake",
+      },
+    });
+    expect(acts.some((a) => a.name === "compound")).toBe(false);
+  });
+
+  it("builds no compound actions when claimable SAT is zero", () => {
+    expect(buildCompoundSatActions({ actor: "alice.wam", claimableUnits: 0n })).toEqual([]);
+    expect(formatSatAsset(1n)).toBe("0.0001 SAT");
+  });
+
+  it("counts unsettled staking rewards as claimable SAT", () => {
+    // pending_rewards is 0 until claim settles; 10,000.0000 SAT staked with a
+    // reward-index delta of 1e18 accrues 10,000.0000 SAT.
+    const units = claimableSatUnits(
+      {
+        owner: "alice.wam",
+        amount: "100000000",
+        paid_hi: 0,
+        paid_lo: "0",
+        pending_rewards: 0,
+      },
+      { rpt_hi: 0, rpt_lo: "1000000000000000000" },
+    );
+    expect(units).toBe(100_000_000n);
+    expect(formatSatAsset(units)).toBe("10000.0000 SAT");
+  });
+
+  it("allows the paired SAT claim + restake and rejects smartastake1::compound", () => {
+    const acts = buildCompoundSatActions({
+      actor: "alice.wam",
+      permission: "active",
+      claimableUnits: 50_000n,
+    });
+    expect(() =>
+      assertActionPolicy(
+        acts.map((a) => ({ contract: a.account, name: a.name, plain: a.data })),
+        "alice.wam",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertActionPolicy(
+        [{ contract: SAT_STAKE_CONTRACT, name: "compound", plain: { account: "alice.wam" } }],
+        "alice.wam",
+      ),
+    ).toThrow(/not allowed/);
+
+    expect(() =>
+      assertActionPolicy(
+        [{ contract: SAT_STAKE_CONTRACT, name: "claim", plain: { owner: "alice.wam" } }],
+        "alice.wam",
+      ),
+    ).toThrow(/exactly smartastake1::claim followed by the SAT restake/);
   });
 });
 

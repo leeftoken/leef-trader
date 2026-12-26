@@ -3,7 +3,10 @@ import {
   alcorTickSpacing,
   buildDipDcaPreset,
   buildFarmBoostPreview,
+  buildFarmBoostPreviewFromSnapshot,
   buildFeeAwareGridPreset,
+  livePoolFeePct,
+  tickFromSqrtPriceX64,
   minFeeAwareGridStepPct,
 } from "./presets";
 import {
@@ -15,7 +18,7 @@ import {
 } from "@/lib/sat/contract";
 import { resolveSatTier, SAT_PRO_THRESHOLD, SAT_STAKER_THRESHOLD } from "@/lib/sat/tiers";
 import { assertActionPolicy, ALCOR_SWAP_CONTRACT } from "@/lib/wallet/policy";
-import { packAlcorStake } from "@/lib/wallet/antelope";
+import { packAlcorStake, packAlcorStakeLastPos } from "@/lib/wallet/antelope";
 
 describe("Farm-Boost LP, Fee-Aware Grid, and Dip DCA presets", () => {
   it("computes accurate Farm-Boost LP dry-run preview with aligned ticks and worst-case fees", () => {
@@ -175,5 +178,114 @@ describe("wallet policy & binary packing for swap.alcor::stake", () => {
         "alice.wam",
       ),
     ).toThrow("takes exactly incentiveId + posId");
+  });
+});
+
+
+describe("PR 98 Bugbot follow-ups", () => {
+  it("derives the live CLMM tick from sqrtPriceX64", () => {
+    // Pool 217 currSlot on 2026-12-26: sqrtPriceX64 27272759895009700214, tick 7820.
+    expect(tickFromSqrtPriceX64("27272759895009700214")).toBe(7820);
+    // Pool 12361: sqrtPriceX64 100770360454522205, tick -104202.
+    expect(tickFromSqrtPriceX64("100770360454522205")).toBe(-104202);
+    expect(tickFromSqrtPriceX64("0")).toBeNull();
+    expect(tickFromSqrtPriceX64(undefined)).toBeNull();
+  });
+
+  it("builds the Farm-Boost preview from the selected pool, not hardcoded pool 217", () => {
+    const snap = {
+      pools: [
+        {
+          id: 1015,
+          fee: 10000,
+          feePct: 1,
+          leef: { symbol: "LEEF", contract: "leefmaincorp", decimals: 4, quantity: 1 },
+          pair: { symbol: "WAX", contract: "eosio.token", decimals: 8, quantity: 1 },
+          leefIsA: false,
+          tvlUsd: 1000,
+          volume24Usd: 100,
+          volumeWeekUsd: 0,
+          volumeUsdMonth: 0,
+          volumeUsd90: 0,
+          volumeLeef24: 0,
+          volumePair24: 0,
+          change24: 0,
+          changeWeek: 0,
+          liquidity: "1",
+          pairPerLeef: 1,
+          leefPerPair: 1,
+          waxPerLeef: 1,
+          usdPerLeef: 1,
+          sqrtPriceX64: "27208638456762288737",
+          tickSpacing: 200,
+        },
+      ],
+      aux: [],
+    };
+    const preview = buildFarmBoostPreviewFromSnapshot(snap, 1015, 100, 35);
+    expect(preview).not.toBeNull();
+    expect(preview!.poolId).toBe(1015);
+    expect(preview!.pair).toBe("WAX/LEEF");
+    expect(preview!.tickLower).not.toBe(preview!.tickUpper);
+    expect(Math.abs(preview!.tickLower % 200)).toBe(0);
+    expect(Math.abs(preview!.tickUpper % 200)).toBe(0);
+    // fee APY = 100 * 1% * 365 / 1000 * 100 = 36.5, and farm APR is not invented
+    expect(preview!.netAprPct).toBeCloseTo(36.5, 5);
+    expect(buildFarmBoostPreviewFromSnapshot(snap, 217, 100, 35)).toBeNull();
+    expect(buildFarmBoostPreviewFromSnapshot(snap, null, 100, 35)).toBeNull();
+  });
+
+  it("reads the selected pool fee tier for the fee-aware grid", () => {
+    const pool = { fee: 10000, feePct: 1 };
+    expect(livePoolFeePct(pool)).toBe(1);
+    expect(livePoolFeePct({ fee: 3000, feePct: 0.3 })).toBe(0.3);
+    expect(livePoolFeePct(null)).toBeNull();
+    const grid = buildFeeAwareGridPreset(livePoolFeePct(pool)!, undefined);
+    expect(grid.risk.gridStepPct).toBeGreaterThanOrEqual(3.9);
+    const tight = buildFeeAwareGridPreset(0.3);
+    expect(grid.risk.gridStepPct).toBeGreaterThan(tight.risk.gridStepPct);
+  });
+
+  it("keeps unknown subscription plans on Free unless the SAT stake qualifies", () => {
+    const nowSec = 1_800_000_000;
+    expect(resolveSatTier({ sub: { user: "alice.wam", plan: 99, expires: nowSec + 3600 }, nowSec }).tier).toBe("Free");
+    expect(resolveSatTier({ sub: { user: "alice.wam", plan: Number.NaN, expires: nowSec + 3600 }, nowSec }).tier).toBe("Free");
+    expect(
+      resolveSatTier({
+        sub: { user: "alice.wam", plan: 99, expires: nowSec + 3600 },
+        stakeRow: { owner: "alice.wam", amount: SAT_STAKER_THRESHOLD * 1e4 },
+        nowSec,
+      }).tier,
+    ).toBe("Staker");
+    expect(
+      resolveSatTier({
+        sub: { user: "alice.wam", plan: 99, expires: nowSec + 3600 },
+        stakeRow: { owner: "alice.wam", amount: SAT_PRO_THRESHOLD * 1e4 },
+        nowSec,
+      }).tier,
+    ).toBe("Pro");
+  });
+
+  it("packs and allows stakelastpos with only incentiveId", () => {
+    const bytes = packAlcorStakeLastPos({ incentiveId: 4173 });
+    expect(bytes.length).toBe(8);
+    expect(() =>
+      assertActionPolicy(
+        [{ contract: ALCOR_SWAP_CONTRACT, name: "stakelastpos", plain: { incentiveId: 4173 } }],
+        "alice.wam",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertActionPolicy(
+        [{ contract: ALCOR_SWAP_CONTRACT, name: "stakelastpos", plain: { incentiveId: 4173, posId: 1 } }],
+        "alice.wam",
+      ),
+    ).toThrow(/exactly incentiveId/);
+    expect(() =>
+      assertActionPolicy(
+        [{ contract: ALCOR_SWAP_CONTRACT, name: "stakelastpos", plain: { incentiveId: -1 } }],
+        "alice.wam",
+      ),
+    ).toThrow(/non-negative integer/);
   });
 });

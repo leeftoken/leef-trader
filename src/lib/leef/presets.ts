@@ -5,6 +5,8 @@
  *  - Dip DCA one-way accumulation preset (single-leg fee, zero round-trip bleed)
  */
 import { DEFAULT_RISK, type BotRisk, type BotStrategy } from "./bot-engine";
+import { feeApyPct } from "./analytics";
+import type { AuxPool, LeefPool, LeefSnapshot } from "./types";
 
 export type FarmBoostPreview = {
   poolId: number;
@@ -44,10 +46,13 @@ export function buildFarmBoostPreview(opts: {
   farmAprPct?: number;
   feeAprPct?: number;
   slippagePct?: number;
+  /** Live pool tick spacing. When omitted, spacing is inferred from the fee tier. */
+  tickSpacing?: number;
 }): FarmBoostPreview {
   const amountUsd = Math.max(0, Number(opts.amountUsd) || 0);
   const rangePct = Math.min(80, Math.max(10, Number(opts.rangePct ?? 35)));
-  const spacing = alcorTickSpacing(opts.feePpm);
+  const liveSpacing = Number(opts.tickSpacing);
+  const spacing = Number.isFinite(liveSpacing) && liveSpacing > 0 ? liveSpacing : alcorTickSpacing(opts.feePpm);
   const halfTicks = Math.max(
     spacing,
     Math.round(Math.log(1 + rangePct / 100) / Math.log(1.0001) / spacing) * spacing,
@@ -127,4 +132,118 @@ export function buildDipDcaPreset(baseRisk: BotRisk = DEFAULT_RISK): {
       maxTradesHour: Math.min(6, baseRisk.maxTradesHour),
     },
   };
+}
+
+/**
+ * Alcor CLMM tick from `sqrtPriceX64`.
+ * price = (sqrtPriceX64 / 2^64)^2, tick = floor(log(price) / log(1.0001)).
+ * Matches `currSlot.tick` on live swap.alcor pools.
+ */
+export function tickFromSqrtPriceX64(sqrtPriceX64: string | number | bigint | undefined): number | null {
+  if (sqrtPriceX64 == null || sqrtPriceX64 === "") return null;
+  let sqrt: bigint;
+  try {
+    sqrt = BigInt(sqrtPriceX64);
+  } catch {
+    return null;
+  }
+  if (sqrt <= 0n) return null;
+  const ratio = Number(sqrt) / 2 ** 64;
+  const price = ratio * ratio;
+  if (!Number.isFinite(price) || price <= 0) return null;
+  return Math.floor(Math.log(price) / Math.log(1.0001));
+}
+
+type PreviewPool = {
+  id: number;
+  fee: number;
+  feePct: number;
+  tickSpacing?: number;
+  sqrtPriceX64?: string;
+  tvlUsd: number;
+  volume24Usd: number;
+  pairLabel: string;
+};
+
+function labelLeefPool(p: LeefPool): string {
+  return `${p.pair.symbol}/${p.leef.symbol}`;
+}
+
+function labelAuxPool(p: AuxPool): string {
+  return `${p.tokenA.symbol}/${p.tokenB.symbol}`;
+}
+
+/** The desk's selected pool, from the LEEF books or the aux books. */
+export function findSnapshotPool(
+  snap: Pick<LeefSnapshot, "pools" | "aux">,
+  selectedPoolId: number | null | undefined,
+): PreviewPool | null {
+  if (selectedPoolId == null || !Number.isFinite(selectedPoolId)) return null;
+  const leef = snap.pools.find((p) => p.id === selectedPoolId);
+  if (leef) {
+    return {
+      id: leef.id,
+      fee: leef.fee,
+      feePct: leef.feePct,
+      tickSpacing: leef.tickSpacing,
+      sqrtPriceX64: leef.sqrtPriceX64,
+      tvlUsd: leef.tvlUsd,
+      volume24Usd: leef.volume24Usd,
+      pairLabel: labelLeefPool(leef),
+    };
+  }
+  const aux = snap.aux.find((p) => p.id === selectedPoolId);
+  if (!aux) return null;
+  return {
+    id: aux.id,
+    fee: aux.fee,
+    feePct: aux.feePct,
+    sqrtPriceX64: aux.sqrtPriceX64,
+    tvlUsd: aux.tvlUsd,
+    volume24Usd: aux.volume24Usd,
+    pairLabel: labelAuxPool(aux),
+  };
+}
+
+/** Live pool fee in percent (0.3 for a 3000 ppm pool, 1 for a 10000 ppm pool). */
+export function livePoolFeePct(pool: { fee?: number; feePct?: number } | null | undefined): number | null {
+  if (!pool) return null;
+  if (typeof pool.feePct === "number" && Number.isFinite(pool.feePct) && pool.feePct > 0) return pool.feePct;
+  if (typeof pool.fee === "number" && Number.isFinite(pool.fee) && pool.fee > 0) return pool.fee / 10_000;
+  return null;
+}
+
+/**
+ * Farm-Boost preview from the live selected pool.
+ * Returns null when that pool is missing or has no usable sqrt price, rather
+ * than substituting a hardcoded pool, tick, fee, or APR.
+ * Farm APR is not in the snapshot, so yield uses the pool's live fee APY only.
+ */
+export function buildFarmBoostPreviewFromSnapshot(
+  snap: Pick<LeefSnapshot, "pools" | "aux">,
+  selectedPoolId: number | null | undefined,
+  amountUsd: number,
+  rangePct = 35,
+): FarmBoostPreview | null {
+  const pool = findSnapshotPool(snap, selectedPoolId);
+  if (!pool) return null;
+  const currentTick = tickFromSqrtPriceX64(pool.sqrtPriceX64);
+  const feePpm = Number(pool.fee);
+  if (currentTick == null || !Number.isFinite(feePpm) || feePpm <= 0) return null;
+  const feeAprPct = feeApyPct({
+    tvlUsd: pool.tvlUsd,
+    volume24Usd: pool.volume24Usd,
+    feePct: livePoolFeePct(pool) ?? feePpm / 10_000,
+  });
+  return buildFarmBoostPreview({
+    poolId: pool.id,
+    pair: pool.pairLabel,
+    currentTick,
+    feePpm,
+    tickSpacing: pool.tickSpacing,
+    amountUsd,
+    rangePct,
+    farmAprPct: 0,
+    feeAprPct,
+  });
 }

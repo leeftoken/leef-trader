@@ -565,6 +565,11 @@ export function packAlcorGetReward(d: { incentiveId: number; posId: number }): U
   return new Writer().u64(BigInt(d.incentiveId)).u64(BigInt(d.posId)).done();
 }
 
+/** `swap.alcor::stake { incentiveId: uint64, posId: uint64 }` */
+export function packAlcorStake(d: { incentiveId: number; posId: number }): Uint8Array {
+  return new Writer().u64(BigInt(d.incentiveId)).u64(BigInt(d.posId)).done();
+}
+
 export type PackedAction = {
   account: string;
   name: string;

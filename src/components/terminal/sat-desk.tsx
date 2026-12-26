@@ -7,17 +7,24 @@ import { walletSession } from "@/lib/wallet/session";
 import { useTerminal } from "@/store/terminal";
 import {
   SAT_CONTRACT,
+  SAT_STAKE_CONTRACT,
+  buildCompoundSatActions,
+  claimableSatUnits,
+  formatSatAsset,
   buildSubscribeAction,
   isDeployed,
   lockYearsLeft,
   readBuckets,
   readLps,
   readPlans,
+  readSatStake,
+  readSatStakeConfig,
   readSplits,
   readSub,
   toEpochSec,
   type Plan,
 } from "@/lib/sat/contract";
+import { resolveSatTier } from "@/lib/sat/tiers";
 
 /**
  * SAT treasury desk: shows the leeftrader contract's subscription plans,
@@ -41,6 +48,40 @@ export function SatDesk() {
   const session = walletSession();
   const actor = session ? String(session.actor) : null;
   const sub = useQuery({ queryKey: ["sat", "sub", actor], queryFn: () => readSub(actor!), enabled: on && !!actor });
+  const satStake = useQuery({ queryKey: ["sat", "stake", actor], queryFn: () => readSatStake(actor!), enabled: on && !!actor });
+  const satStakeConfig = useQuery({ queryKey: ["sat", "stake-config"], queryFn: readSatStakeConfig, enabled: on && !!actor, staleTime: 30_000 });
+  const tierInfo = resolveSatTier({ sub: sub.data, stakeRow: satStake.data });
+  const claimableUnits = claimableSatUnits(satStake.data, satStakeConfig.data);
+  const [compounding, setCompounding] = useState(false);
+
+  async function compoundSat() {
+    if (!session || !actor) return;
+    setCompounding(true); setMsg(null);
+    try {
+      // Re-read right before signing: claim settles rewards that are not yet
+      // written into pending_rewards, and the restake quantity must match.
+      const [stakeRow, stakeConfig] = await Promise.all([readSatStake(actor), readSatStakeConfig()]);
+      const units = claimableSatUnits(stakeRow, stakeConfig);
+      const actions = buildCompoundSatActions({
+        actor,
+        permission: String(session.permission),
+        claimableUnits: units,
+      });
+      if (actions.length === 0) {
+        setMsg("No claimable SAT rewards to compound.");
+        void satStake.refetch();
+        void satStakeConfig.refetch();
+        return;
+      }
+      if (!window.confirm(`Claim ${formatSatAsset(units)} and restake it on ${SAT_STAKE_CONTRACT}? Your wallet will ask you to sign one transaction.`)) return;
+      const r = await session.transact({ actions });
+      setMsg(`Compounded: ${String(r.resolved?.transaction.id ?? "submitted")}`);
+      void satStake.refetch();
+      void satStakeConfig.refetch();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    } finally { setCompounding(false); }
+  }
   const setTab = useTerminal((s) => s.setTab);
   const [busy, setBusy] = useState<number | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -72,6 +113,30 @@ export function SatDesk() {
       )}
       {on && (
         <>
+          <section className="rounded-lg border border-border/60 bg-background/60 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h3 className="font-medium">Membership tier</h3>
+                <Badge variant={tierInfo.tier === "Pro" ? "leef" : tierInfo.tier === "Staker" ? "default" : "secondary"}>
+                  {tierInfo.tier}
+                </Badge>
+                {actor && <span className="text-xs text-muted-foreground">via {tierInfo.via}</span>}
+              </div>
+              {actor && (
+                <Button size="sm" variant="outline" disabled={!session || compounding || claimableUnits <= 0n} onClick={() => void compoundSat()}>
+                  {compounding ? <Loader2 className="size-3 animate-spin" /> : "1-Click Compound SAT"}
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Staked: <strong>{tierInfo.stakedSat.toLocaleString("en-US", { maximumFractionDigits: 2 })} SAT</strong>
+              {" · "}Staker = ≥10,000 SAT staked or Plan #1 · Pro = ≥100,000 SAT staked or Plan #2/#3.
+              {" "}SAT contracts are not independently audited.
+            </p>
+            <ul className="list-disc pl-5 text-xs text-muted-foreground space-y-0.5">
+              {tierInfo.perks.map((perk) => <li key={perk}>{perk}</li>)}
+            </ul>
+          </section>
           <section>
             <h3 className="mb-1 font-medium">Subscription plans</h3>
             {(plans.data ?? []).filter((p) => p.active).map((p) => (

@@ -29,6 +29,7 @@ import {
   type BotStrategy,
 } from "@/lib/leef/bot-engine";
 import { WAX_HIGH_ACTIVITY_RISK, WAX_MICRO_ACTIVE_RISK } from "@/lib/leef/risk-profiles";
+import { buildDipDcaPreset, buildFarmBoostPreview, buildFeeAwareGridPreset, type FarmBoostPreview } from "@/lib/leef/presets";
 import { positionMarkUsd } from "@/lib/leef/risk-usd";
 import { usdPriceOf } from "@/lib/leef/cost-model";
 import { fmtNum, fmtUsd } from "@/lib/leef/format";
@@ -108,6 +109,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
   const liveBalances = useWallet((s) => s.liveBalances);
   const balances = mode === "live" ? liveBalances : paperBalances;
   const [confirmLive, setConfirmLive] = useState(false);
+  const [farmPreview, setFarmPreview] = useState<FarmBoostPreview | null>(null);
   const [confirmForce, setConfirmForce] = useState<"buy" | "sell" | null>(null);
   const [busyForce, setBusyForce] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -643,6 +645,50 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
             }}>WAX High Activity</Button>
           </div>
         </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
+          <span className="mr-1 text-xs font-medium text-muted-foreground">1-Click Profitable Presets</span>
+          <Button type="button" size="sm" variant="secondary" disabled={b.running} onClick={() => {
+            const p = buildFeeAwareGridPreset(0.3, b.risk);
+            b.setStrategy(p.strategy);
+            b.setRisk(p.risk);
+          }}>Fee-Aware Grid (≥2.5% step)</Button>
+          <Button type="button" size="sm" variant="secondary" disabled={b.running} onClick={() => {
+            const p = buildDipDcaPreset(b.risk);
+            b.setStrategy(p.strategy);
+            b.setRisk(p.risk);
+          }}>Dip DCA (1-way)</Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => {
+            setFarmPreview((prev) =>
+              prev
+                ? null
+                : buildFarmBoostPreview({
+                    poolId: 217,
+                    pair: "WAX/LEEF",
+                    currentTick: 0,
+                    feePpm: 3000,
+                    amountUsd: Math.max(10, b.risk.maxPositionUsd),
+                    rangePct: 35,
+                    farmAprPct: 60,
+                    feeAprPct: 0.5,
+                  }),
+            );
+          }}>Farm-Boost LP Preview</Button>
+        </div>
+        {farmPreview && (
+          <div className="mt-2 rounded-md border border-border/60 bg-background/70 p-2.5 text-xs text-muted-foreground">
+            <div className="font-medium text-foreground">
+              Farm-Boost LP Dry-Run Preview — {farmPreview.pair} (Pool #{farmPreview.poolId})
+            </div>
+            <div className="mt-1 grid gap-1 sm:grid-cols-3 font-mono text-[11px] tabular-nums">
+              <div>Size: ${farmPreview.amountUsd.toFixed(0)} (50/50) · ±{farmPreview.rangePct}%</div>
+              <div>Ticks: {farmPreview.tickLower} .. {farmPreview.tickUpper}</div>
+              <div>Est. yield: ${farmPreview.expectedDailyUsd.toFixed(3)}/d (${farmPreview.expectedMonthlyUsd.toFixed(2)}/mo · {farmPreview.netAprPct.toFixed(1)}% APR)</div>
+            </div>
+            <div className="mt-1 text-[11px]">
+              Worst-case entry fee + slippage: ${farmPreview.worstCaseEntryFeeUsd.toFixed(2)} ({farmPreview.worstCaseEntryFeePct.toFixed(2)}%) · est. breakeven {Number.isFinite(farmPreview.breakevenDays) ? `${farmPreview.breakevenDays.toFixed(1)}d` : "n/a"}.
+            </div>
+          </div>
+        )}
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
           <span className="mr-1 text-xs text-muted-foreground">Protection switches</span>
           <Button type="button" size="sm" variant={flowGuardEnabled ? "secondary" : "outline"} aria-pressed={flowGuardEnabled} onClick={() => setFlowGuardEnabled(!flowGuardEnabled)}>

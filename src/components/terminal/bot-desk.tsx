@@ -329,6 +329,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
         flow: previewVolumeContext.flow,
         flowStates: previewVolumeContext.flowStates,
         echoCostUsd: previewVolumeContext.echoCostUsd,
+        consecutiveLosses: b.stats.consecutiveLosses ?? 0,
         quote: b.quote,
         base: b.base,
         growthTargets: b.growthTargets,
@@ -592,7 +593,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
           <div>
             <h3 className="text-sm font-medium">Quick setup</h3>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Choose a risk profile. WAX High Activity raises the pace to 120 trades/hour, permits up to 5% modeled impact and 1.75% per-echo loss, and caps echo spend at $10/session. Session loss and drawdown stops stay on.
+              Choose a profit-first risk profile. All presets disable automatic volume-echo loss-taking (maxEchoLossPct 0%), enforce a ≥0.15% post-fee net edge floor, and auto-stop after 3 consecutive losing trades.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -605,7 +606,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
                 slippage: 0.4,
                 minConfidence: 75,
                 minEdgePct: 0.75,
-                maxEchoLossPct: 0.75,
+                maxEchoLossPct: 0,
                 maxQuoteAgeSec: 30,
                 maxHops: 2,
                 maxPoolSharePct: 2,
@@ -621,7 +622,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
                 slippage: 0.5,
                 minConfidence: 70,
                 minEdgePct: 0.6,
-                maxEchoLossPct: 1,
+                maxEchoLossPct: 0,
                 maxQuoteAgeSec: 35,
                 maxHops: 3,
                 maxPoolSharePct: 3,
@@ -698,6 +699,14 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
         <div className="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
           The Alcor book is stale — the bot holds until live data returns.
+        </div>
+      )}
+      {b.strategy === "volume" && (
+        <div className="flex items-start gap-2 rounded-lg border border-sell/40 bg-sell/10 px-3 py-2 text-xs text-sell">
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            <strong>Volume Maker warning:</strong> Intentionally pays LP fees to print volume and is expected to lose money on every round-trip. Switch to <strong>Auto</strong> or <strong>Spread arb</strong> for profit-only trading.
+          </span>
         </div>
       )}
 
@@ -951,7 +960,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
               )}
             </Card>
             <Card className="p-4">
-              <div className="text-xs uppercase tracking-wider text-subtle">Live realized P&L</div>
+              <div className="text-xs uppercase tracking-wider text-subtle">Net P&L (after LP fees & slippage)</div>
               <div
                 className={cn(
                   "mt-1 font-mono text-lg tabular-nums",
@@ -963,6 +972,12 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
               </div>
               <div className="text-xs text-muted-foreground">
                 {liveWinRate == null ? "No settled live outcomes yet" : `win rate ${(liveWinRate * 100).toFixed(0)}%`} · {liveClosedTrades} closed
+                {" · "}loss streak {b.stats.consecutiveLosses ?? 0}/{b.goals.maxConsecutiveLosses ?? 3}
+              </div>
+              <div className="mt-1.5 grid grid-cols-3 gap-1 border-t border-border/50 pt-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                <div>Gross: {(b.stats.grossRealizedUsd ?? b.stats.realizedUsd) >= 0 ? "+" : ""}{fmtUsd(b.stats.grossRealizedUsd ?? b.stats.realizedUsd, 3)}</div>
+                <div>LP fees: -{fmtUsd(b.stats.estLpFeesUsd ?? 0, 3)}</div>
+                <div>Plat: -{fmtUsd(b.stats.estPlatformFeesUsd ?? 0, 4)}</div>
               </div>
               <div className="mt-1 text-xs text-muted-foreground">
                 Paper: {paperRealizedUsd >= 0 ? "+" : ""}{fmtUsd(paperRealizedUsd, 2)} · {paperClosedTrades} closed

@@ -172,6 +172,7 @@ describe("evaluateBot with quote=USDT (end-to-end sizing)", () => {
     minTradeUsd: 0.5,
     maxPositionUsd: 20,
     operationalReserveUsd: 0,
+    maxEchoLossPct: 1.5,
     volumeFlowGateMin: 0,
     echoBudgetUsd: 0,
   };

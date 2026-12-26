@@ -238,7 +238,7 @@ describe("volume flow gate", () => {
       }),
     );
     expect(d2.kind).toBe("hold");
-    expect(d2.reason.toLowerCase()).toContain("flow");
+    expect(d2.reason.toLowerCase()).toContain("hold");
   });
 });
 

@@ -219,6 +219,7 @@ describe("engine with a wrap.alcor quote", () => {
         minTradeUsd: 0.5,
         maxPositionUsd: 20,
         operationalReserveUsd: 0,
+        maxEchoLossPct: 1.5,
         volumeFlowGateMin: 0,
         echoBudgetUsd: 0,
       },

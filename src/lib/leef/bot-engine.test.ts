@@ -63,7 +63,7 @@ function snapshot(): LeefSnapshot {
 }
 
 describe("Auto strategy WAX micro fallback", () => {
-  it("uses a bounded multi-pool tape clip after no profitable candidate or atomic echo exists", () => {
+  it("holds instead of falling back to losing volume tape when no profitable candidate exists", () => {
     const snap = snapshot();
     const decision = evaluateBot({
       now: Date.now(),
@@ -91,11 +91,6 @@ describe("Auto strategy WAX micro fallback", () => {
       echoCostUsd: 0,
       flowStates: null,
     });
-    expect(decision.kind).toBe("swap");
-    if (decision.kind !== "swap") return;
-    expect(decision.opportunity?.intent).toBe("volume");
-    expect(decision.minNetPct).toBe(-0.5);
-    expect(decision.reason).toContain("bounded LEEF volume tape");
-    expect(decision.amountIn).toBeGreaterThan(0);
+    expect(decision.kind).toBe("hold");
   });
 });

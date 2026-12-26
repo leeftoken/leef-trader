@@ -74,6 +74,14 @@ export type BotStats = {
   echoCostUsd: number;
   /** Last closed trade's P&L — feeds the adaptive cooldown (anti-tilt). */
   lastPnlUsd: number;
+  /** Consecutive losing closed trades (feeds 3-loss auto-stop). */
+  consecutiveLosses: number;
+  /** Cumulative gross realized P&L before estimated LP & platform fees. */
+  grossRealizedUsd: number;
+  /** Cumulative estimated LP swap fees & slippage (USD). */
+  estLpFeesUsd: number;
+  /** Cumulative platform fees (0.001%, USD). */
+  estPlatformFeesUsd: number;
   /** Calibration memory per strategy id (LIVE fills only). */
   byStrategy: Record<string, StrategyPerf>;
   /**
@@ -162,7 +170,7 @@ type BotState = {
   applyRecoveredExecution: (txid: string, position: Position | null) => void;
   setGridAnchor: (usd: number | null) => void;
   bumpPositionHigh: (usd: number) => void;
-  recordResult: (pnlUsd: number, equityUsd: number, mode: "live" | "paper") => void;
+  recordResult: (pnlUsd: number, equityUsd: number, mode: "live" | "paper", costs?: { lpFeesUsd?: number; platformFeeUsd?: number }) => void;
   recordVolume: (volumeUsd: number, costUsd: number) => void;
   /** Calibration: record one closed trade under the strategy that opened it.
    *  `mode` splits paper fills from live — paper never touches live calibration. */
@@ -201,6 +209,10 @@ const freshStats = (equityUsd: number): BotStats => ({
   volumeUsd: 0,
   echoCostUsd: 0,
   lastPnlUsd: 0,
+  consecutiveLosses: 0,
+  grossRealizedUsd: 0,
+  estLpFeesUsd: 0,
+  estPlatformFeesUsd: 0,
   byStrategy: {},
   byStrategyPaper: {},
   startedAt: Date.now(),
@@ -246,7 +258,7 @@ export const useBot = create<BotState>()(
           stats:
             s.stats.trades === 0 && s.stats.realizedUsd === 0
               ? freshStats(equityUsd)
-              : s.stats,
+              : { ...s.stats, consecutiveLosses: 0 },
           lastReason: "Bot running — scanning each 30s book pull",
         })),
       stop: (reason) =>
@@ -350,8 +362,13 @@ export const useBot = create<BotState>()(
             ? { position: { ...s.position, highUsd: usd } }
             : {},
         ),
-      recordResult: (pnlUsd, equityUsd, mode) =>
-        set((s) => ({
+      recordResult: (pnlUsd, equityUsd, mode, costs) =>
+        set((s) => {
+          const lpFees = Math.max(0, costs?.lpFeesUsd ?? 0);
+          const platFees = Math.max(0, costs?.platformFeeUsd ?? 0);
+          const prevConsec = s.stats.consecutiveLosses ?? 0;
+          const nextConsec = pnlUsd < 0 ? prevConsec + 1 : pnlUsd > 0 ? 0 : prevConsec;
+          return {
           stats: {
             ...s.stats,
             // Combined totals remain useful for wallet-wide session context.
@@ -372,9 +389,14 @@ export const useBot = create<BotState>()(
             paperRealizedUsd:
               (s.stats.paperRealizedUsd ?? 0) + (mode === "paper" ? pnlUsd : 0),
             lastPnlUsd: pnlUsd,
+            consecutiveLosses: nextConsec,
+            grossRealizedUsd: (s.stats.grossRealizedUsd ?? s.stats.realizedUsd ?? 0) + pnlUsd + lpFees + platFees,
+            estLpFeesUsd: (s.stats.estLpFeesUsd ?? 0) + lpFees,
+            estPlatformFeesUsd: (s.stats.estPlatformFeesUsd ?? 0) + platFees,
             equity: [...s.stats.equity, { t: Date.now(), usd: equityUsd }].slice(-120),
           },
-        })),
+        };
+        }),
       recordStrategyPerf: (strategy, r, mode = "live") => {
         // Evidence journal: per-trade calibration (the store keeps only the
         // aggregates; the journal keeps each predicted-vs-realized pair).

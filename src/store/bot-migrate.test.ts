@@ -35,19 +35,24 @@ describe("bot store v16 migration", () => {
     expect(out.riskMigrationNotice).toMatch(/Safer risk defaults/);
   });
 
-  it("v15 untouched WAX defaults migrate to the bounded active micro profile", () => {
+  it("v15 untouched WAX defaults migrate to the profit-first micro profile", () => {
     const out = migrate(
       {
         base: "LEEF",
         quote: "WAX",
-        risk: { ...DEFAULT_RISK },
+        risk: {
+          ...DEFAULT_RISK,
+          maxEchoLossPct: 1.5,
+          volumeFlowGateMin: 0,
+          minNetEdgePct: 0,
+        },
       },
       15,
     );
-    expect(out.risk.maxTradesHour).toBe(60);
-    expect(out.risk.cooldownSec).toBe(10);
-    expect(out.risk.maxImpactPct).toBe(4);
-    expect(out.risk.maxPoolSharePct).toBe(7.5);
+    expect(out.risk.maxTradesHour).toBe(40);
+    expect(out.risk.cooldownSec).toBe(20);
+    expect(out.risk.maxImpactPct).toBe(3);
+    expect(out.risk.maxPoolSharePct).toBe(5);
     expect(out.riskMigrationNotice).toMatch(/WAX Micro Active profile applied/);
   });
 

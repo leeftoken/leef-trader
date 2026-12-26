@@ -29,7 +29,7 @@ import {
   type BotStrategy,
 } from "@/lib/leef/bot-engine";
 import { WAX_HIGH_ACTIVITY_RISK, WAX_MICRO_ACTIVE_RISK } from "@/lib/leef/risk-profiles";
-import { buildDipDcaPreset, buildFarmBoostPreview, buildFeeAwareGridPreset, type FarmBoostPreview } from "@/lib/leef/presets";
+import { buildDipDcaPreset, buildFarmBoostPreviewFromSnapshot, buildFeeAwareGridPreset, findSnapshotPool, livePoolFeePct, type FarmBoostPreview } from "@/lib/leef/presets";
 import { positionMarkUsd } from "@/lib/leef/risk-usd";
 import { usdPriceOf } from "@/lib/leef/cost-model";
 import { fmtNum, fmtUsd } from "@/lib/leef/format";
@@ -110,6 +110,15 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
   const balances = mode === "live" ? liveBalances : paperBalances;
   const [confirmLive, setConfirmLive] = useState(false);
   const [farmPreview, setFarmPreview] = useState<FarmBoostPreview | null>(null);
+  const selectedPoolId = useTerminal((s) => s.selectedPoolId);
+  const selectedPool = findSnapshotPool(snap, selectedPoolId);
+  const liveGridFeePct = livePoolFeePct(selectedPool);
+  const liveFarmPreview = buildFarmBoostPreviewFromSnapshot(
+    snap,
+    selectedPoolId,
+    Math.max(10, b.risk.maxPositionUsd),
+    35,
+  );
   const [confirmForce, setConfirmForce] = useState<"buy" | "sell" | null>(null);
   const [busyForce, setBusyForce] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -647,8 +656,9 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
           <span className="mr-1 text-xs font-medium text-muted-foreground">1-Click Profitable Presets</span>
-          <Button type="button" size="sm" variant="secondary" disabled={b.running} onClick={() => {
-            const p = buildFeeAwareGridPreset(0.3, b.risk);
+          <Button type="button" size="sm" variant="secondary" disabled={b.running || liveGridFeePct == null} onClick={() => {
+            if (liveGridFeePct == null) return;
+            const p = buildFeeAwareGridPreset(liveGridFeePct, b.risk);
             b.setStrategy(p.strategy);
             b.setRisk(p.risk);
           }}>Fee-Aware Grid (≥2.5% step)</Button>
@@ -657,21 +667,8 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
             b.setStrategy(p.strategy);
             b.setRisk(p.risk);
           }}>Dip DCA (1-way)</Button>
-          <Button type="button" size="sm" variant="outline" onClick={() => {
-            setFarmPreview((prev) =>
-              prev
-                ? null
-                : buildFarmBoostPreview({
-                    poolId: 217,
-                    pair: "WAX/LEEF",
-                    currentTick: 0,
-                    feePpm: 3000,
-                    amountUsd: Math.max(10, b.risk.maxPositionUsd),
-                    rangePct: 35,
-                    farmAprPct: 60,
-                    feeAprPct: 0.5,
-                  }),
-            );
+          <Button type="button" size="sm" variant="outline" disabled={!farmPreview && liveFarmPreview == null} onClick={() => {
+            setFarmPreview((prev) => (prev ? null : liveFarmPreview));
           }}>Farm-Boost LP Preview</Button>
         </div>
         {farmPreview && (
@@ -686,6 +683,7 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
             </div>
             <div className="mt-1 text-[11px]">
               Worst-case entry fee + slippage: ${farmPreview.worstCaseEntryFeeUsd.toFixed(2)} ({farmPreview.worstCaseEntryFeePct.toFixed(2)}%) · est. breakeven {Number.isFinite(farmPreview.breakevenDays) ? `${farmPreview.breakevenDays.toFixed(1)}d` : "n/a"}.
+              Yield uses this pool's live fee APR. Farm incentive APR is not in the snapshot, so it is not included.
             </div>
           </div>
         )}

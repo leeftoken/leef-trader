@@ -45,7 +45,7 @@ export const MAX_SLIPPAGE_PCT = 3;
 const ALLOWED_SWAP_TO = new Set([ALCOR_SWAP_CONTRACT, DEFIBOX_SWAP, TACO_SWAP, NEFTY_SWAP]);
 
 /** The only actions this app may ever call on the AMM contract itself. */
-const ALCOR_AMM_ACTIONS = new Set(["addliquid", "subliquid", "collect", "getreward", "stake"]);
+const ALCOR_AMM_ACTIONS = new Set(["addliquid", "subliquid", "collect", "getreward", "stake", "stakelastpos"]);
 
 /** LEEF staking rewarder: `claim { user }` pays the caller's own rewards. */
 export const LEEF_REWARDER = "leefrewarder";
@@ -340,6 +340,16 @@ export function assertActionPolicy(
           if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
             fail(`${action.name} ${k} must be a non-negative integer`);
           }
+        }
+      }
+      if (action.name === "stakelastpos") {
+        // Same-transaction farm stake of the position just created by addliquid.
+        // Live ABI is only incentiveId — a posId here would be the wrong action.
+        const keys = Object.keys(action.plain).sort().join(",");
+        if (keys !== "incentiveId") fail("stakelastpos takes exactly incentiveId");
+        const v = action.plain.incentiveId;
+        if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
+          fail("stakelastpos incentiveId must be a non-negative integer");
         }
       }
       continue;

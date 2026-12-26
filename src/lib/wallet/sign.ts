@@ -11,6 +11,7 @@ import {
   packAddLiquid,
   packAlcorGetReward,
   packAlcorStake,
+  packAlcorStakeLastPos,
   packCollect,
   packDelegateBw,
   packRewarderClaim,
@@ -946,8 +947,14 @@ export async function signAndPushAddLiquidity(opts: {
   tickUpper: number;
   /** Slippage buffer for the min bounds, percent. */
   slippagePct: number;
-  /** Optional Alcor farm incentive ID + existing position ID to stake in the same transaction. */
-  stake?: { incentiveId: number; posId: number };
+  /**
+   * Optional Alcor farm incentive to stake in the same transaction.
+   * A position created by `addliquid` gets its id on chain, so this appends
+   * `swap.alcor::stakelastpos { incentiveId }` (live ABI), not `stake` with a
+   * caller-supplied posId. Stake an already-known position with
+   * `signAndPushStakePosition`.
+   */
+  stake?: { incentiveId: number };
 }): Promise<{ txid: string }> {
   const owner = walletSession() ? String(walletSession()!.actor) : opts.account;
   const amountA = formatAsset(opts.amountA, opts.tokenA);
@@ -993,9 +1000,9 @@ export async function signAndPushAddLiquidity(opts: {
         ? [
             {
               contract: ALCOR_SWAP_CONTRACT,
-              name: "stake" as const,
-              plain: { incentiveId: opts.stake.incentiveId, posId: opts.stake.posId },
-              dataBytes: packAlcorStake(opts.stake),
+              name: "stakelastpos" as const,
+              plain: { incentiveId: opts.stake.incentiveId },
+              dataBytes: packAlcorStakeLastPos({ incentiveId: opts.stake.incentiveId }),
             },
           ]
         : []),

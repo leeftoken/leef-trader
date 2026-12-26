@@ -570,6 +570,15 @@ export function packAlcorStake(d: { incentiveId: number; posId: number }): Uint8
   return new Writer().u64(BigInt(d.incentiveId)).u64(BigInt(d.posId)).done();
 }
 
+/**
+ * `swap.alcor::stakelastpos { incentiveId: uint64 }`
+ * Live WAX mainnet ABI: stakes the newest position of the farm's pool, so a
+ * position opened by `addliquid` can be staked in the same transaction.
+ */
+export function packAlcorStakeLastPos(d: { incentiveId: number }): Uint8Array {
+  return new Writer().u64(BigInt(d.incentiveId)).done();
+}
+
 export type PackedAction = {
   account: string;
   name: string;

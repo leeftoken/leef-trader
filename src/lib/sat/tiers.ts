@@ -82,7 +82,9 @@ export function resolveSatTier(opts: {
 
   const expSec = opts.sub ? toEpochSec(opts.sub.expires) : 0;
   const subActive = !!opts.sub && expSec > nowSec;
-  const subTier: SatTierName = subActive ? (PLAN_TIER[Number(opts.sub!.plan)] ?? "Staker") : "Free";
+  // Unknown or malformed plan ids stay Free. A qualifying on-chain SAT stake
+  // can still raise the result to Staker or Pro below.
+  const subTier: SatTierName = subActive ? (PLAN_TIER[Number(opts.sub!.plan)] ?? "Free") : "Free";
 
   const rank: Record<SatTierName, number> = { Free: 0, Staker: 1, Pro: 2 };
   const tier: SatTierName = rank[stakeTier] >= rank[subTier] ? stakeTier : subTier;

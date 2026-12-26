@@ -1,5 +1,6 @@
 import {
   backedPools,
+  feeToPct,
   MIN_LEEF_BACKING,
   quoteConstantProduct,
   virtualLeefPairReserves,
@@ -16,6 +17,8 @@ import {
   type GrowthTarget,
 } from "./growth-engine";
 import { DEFAULT_COSTS, realizedVolPerSec, usdPriceOf } from "./cost-model";
+import { HIGH_FEE_MIN_GROSS_PCT, HIGH_FEE_POOL_PCT, MIN_PROFIT_ARB_NET_PCT } from "./arb-guard";
+import { PLATFORM_FEE_RATE } from "./platform-fee";
 import { classifyRegime, dangerScore, regimeWeight, type FlowRiskContext } from "./regime";
 import { hotPoolIds } from "@/lib/market/execution-state";
 import type { PoolFlowState } from "@/lib/market/swap-flow";
@@ -77,7 +80,7 @@ export const STRATEGIES: {
     name: "Auto",
     tagline: "Orchestrator — strategies compete on expected value",
     detail:
-      "Auto ranks scored opportunities AND a holdings-based next hop (WAX/LEEF/TLM/USDC/… → best one-shot swap or cycle). After every fill the graph is rebuilt. HOLD is a successful outcome. Volume is last and never runs just to print tape.",
+      "Auto ranks scored opportunities AND a holdings-based next hop (WAX/LEEF/TLM/USDC/… → best one-shot swap or cycle). After every fill the graph is rebuilt. HOLD is a successful outcome — Auto is strictly profit-only and never falls back to fee-burning volume round-trips.",
     bestFor: "Default — one mode that adapts",
   },
   {
@@ -192,6 +195,8 @@ export type BotGoals = {
    * `maxSessionLossUsd` is 0. 0 (with maxSessionLossUsd 0) = off (unsafe).
    */
   maxDailyLossPct: number;
+  /** Stop the bot after this many consecutive losing trades. 0 = off. Default 3. */
+  maxConsecutiveLosses?: number;
 };
 
 export type BotRisk = {
@@ -270,6 +275,7 @@ export const DEFAULT_GOALS: BotGoals = {
   maxDrawdownPct: 10,
   maxSessionLossUsd: 0,
   maxDailyLossPct: 3,
+  maxConsecutiveLosses: 3,
 };
 
 export const DEFAULT_RISK: BotRisk = {
@@ -293,14 +299,14 @@ export const DEFAULT_RISK: BotRisk = {
   // Two 0.3% LP tiers + impact typically cost 0.6–1.5%. Inside this budget
   // a volume echo is "zero-loss average" after fees — the on-chain min-out
   // still reverts anything worse. Not wash trading: cost is bounded.
-  maxEchoLossPct: 1.5,
+  maxEchoLossPct: 0,
   // OFF-BY-DESIGN (evidence, audit C6): the chain's median swap is $0.005
   // and pools see 45-min trade droughts — printing tape on a book nobody
   // else touches buys nothing. Even 10 min of quiet gated the WHOLE session
   // on dead books ("no third-party swap observed this session"), so nothing
   // ever traded. Disabled pending more tape data; the echo budget below
   // still bounds what volume strategies may spend.
-  volumeFlowGateMin: 0,
+  volumeFlowGateMin: 15,
   echoBudgetUsd: 5,
   // OFF-BY-DESIGN (evidence, audit C6): the exact-quote gate enforces
   // guaranteedOut ≥ minNetEdgePct, and a 0.1% floor needs a 0.3% CLMM clip
@@ -308,7 +314,7 @@ export const DEFAULT_RISK: BotRisk = {
   // on WAX micro books, so every candidate was vetoed ("guaranteed −1.27%
   // < floor 0.1%"). 0 = the exact-gate floor IS the on-chain min-out by
   // design (always satisfied by construction, still never loss-making).
-  minNetEdgePct: 0,
+  minNetEdgePct: 0.15,
   maxQuoteAgeSec: 45,
   maxHops: 4,
   maxPoolSharePct: 5,
@@ -445,6 +451,8 @@ export type BotInput = {
   flowStates?: PoolFlowState[] | null;
   /** Session echo cost so far (stats.echoCostUsd) — feeds the echo budget. */
   echoCostUsd?: number;
+  /** Consecutive losing closed trades in this session (feeds 3-loss auto-stop). */
+  consecutiveLosses?: number;
 };
 
 /* ------------------------------------------------------------------ */
@@ -749,6 +757,16 @@ export function findArb(
     for (const sellPool of quotePools) {
       if (!allowSamePool && sellPool.id === buyPool.id) continue;
       const sellRes = virtualLeefPairReserves(sellPool);
+      if (!allowSamePool) {
+        const buyFeePct = feeToPct(buyPool.fee);
+        const sellFeePct = feeToPct(sellPool.fee);
+        if (buyFeePct >= HIGH_FEE_POOL_PCT || sellFeePct >= HIGH_FEE_POOL_PCT) {
+          const buySpot = (buyRes?.leef ?? buyPool.leef.quantity) / Math.max(1e-12, buyRes?.pair ?? buyPool.pair.quantity);
+          const sellSpot = (sellRes?.pair ?? sellPool.pair.quantity) / Math.max(1e-12, sellRes?.leef ?? sellPool.leef.quantity);
+          const grossSpreadPct = (buySpot * sellSpot - 1) * 100;
+          if (!(grossSpreadPct > HIGH_FEE_MIN_GROSS_PCT)) continue;
+        }
+      }
       const q2 = quoteConstantProduct(
         q1.amountOut,
         sellRes?.leef ?? sellPool.leef.quantity,
@@ -756,11 +774,12 @@ export function findArb(
         sellPool.fee,
       );
       if (q2.amountOut <= 0 || q2.priceImpact > 0.2) continue;
-      const profitPct = q2.amountOut / quoteIn - 1;
+      const netQuoteOut = q2.amountOut * (1 - PLATFORM_FEE_RATE);
+      const profitPct = netQuoteOut / quoteIn - 1;
       const impactPct = 1 - (1 - q1.priceImpact) * (1 - q2.priceImpact);
       // Rank by net QUOTE profit, not percentage — a small clip at +0.8% can
       // beat a fat clip at +0.3% after impact.
-      const profitQuote = q2.amountOut - quoteIn;
+      const profitQuote = netQuoteOut - quoteIn;
       const bestProfit = best ? best.quoteOut - best.quoteIn : -Infinity;
       if (profitPct * 100 >= minProfitPct && profitQuote > bestProfit) {
         best = {
@@ -770,7 +789,7 @@ export function findArb(
           baseToken: { ...buyPool.leef },
           quoteIn,
           baseMid: q1.amountOut,
-          quoteOut: q2.amountOut,
+          quoteOut: netQuoteOut,
           profitPct,
           impactPct,
         };
@@ -945,46 +964,6 @@ function scoreBuyOpportunity(opts: {
   });
 }
 
-function scoreTapeVolumeOpportunity(opts: {
-  tape: NonNullable<ReturnType<typeof planLeefTape>>;
-  quoteAgeMs: number;
-  maxQuoteAgeMs: number;
-  snap: LeefSnapshot;
-  balances: Record<string, number>;
-  calibration?: CalibrationMemory;
-}): ScoredOpportunity {
-  const tape = opts.tape;
-  return buildScoredOpportunity({
-    fingerprint: opportunityFingerprint({
-      kind: "volume-tape",
-      tokenIn: tape.tokenIn,
-      tokenOut: tape.tokenOut,
-      routeId: tape.route.id,
-    }),
-    intent: "volume",
-    source: "volume-tape",
-    tokenIn: tape.tokenIn,
-    tokenOut: tape.tokenOut,
-    amountIn: tape.amountIn,
-    notionalUsd: tape.usdIn,
-    expectedNetProfitUsd: tape.netUsd,
-    expectedNetEdgePct: tape.netPct,
-    hops: routeComplexity(tape.route).hops,
-    liquidityUsd: tape.route.tvlUsd,
-    impactPct: tape.route.priceImpact * 100,
-    split: tape.route.kind === "split",
-    actions: routeComplexity(tape.route).actions,
-    quoteAgeMs: opts.quoteAgeMs,
-    maxQuoteAgeMs: opts.maxQuoteAgeMs,
-    inventoryFactor: inventoryFactor({
-      snap: opts.snap,
-      balances: opts.balances,
-      tokenOut: tape.tokenOut,
-    }),
-    calibrationHaircut: calibrationHaircut(opts.calibration),
-    strategyConfidence: 1,
-  });
-}
 
 function scoreArbOpportunity(opts: {
   source: string;
@@ -1098,7 +1077,14 @@ export function evaluateBot(input: BotInput): Decision {
   if (lossCap > 0 && input.sessionRealizedUsd <= -lossCap) {
     return {
       kind: "stop",
-      reason: `Session loss limit −$${lossCap.toFixed(2)} hit (realized $${input.sessionRealizedUsd.toFixed(2)}) — bot stopped`,
+      reason: `Session loss limit −${lossCap.toFixed(2)} hit (realized ${input.sessionRealizedUsd.toFixed(2)}) — bot stopped`,
+    };
+  }
+  const maxConsec = goals.maxConsecutiveLosses ?? DEFAULT_GOALS.maxConsecutiveLosses ?? 3;
+  if (maxConsec > 0 && (input.consecutiveLosses ?? 0) >= maxConsec) {
+    return {
+      kind: "stop",
+      reason: `Auto-stopped after ${input.consecutiveLosses} consecutive losing trades (limit ${maxConsec}) — review LP fees & spreads before resuming`,
     };
   }
 
@@ -1347,7 +1333,8 @@ export function evaluateBot(input: BotInput): Decision {
       const gatePct =
         ((1 + risk.minEdgePct / 100) / Math.max(0.9, 1 - risk.slippage / 100) - 1) * 100;
       // Spread-arb hygiene: both legs must be hot/fresh pools.
-      const plan = findBestArb(snap, quoteAvail, gatePct, false, minIn, freshIds, quote, base);
+      const effectiveGatePct = Math.max(MIN_PROFIT_ARB_NET_PCT, gatePct, risk.minNetEdgePct);
+      const plan = findBestArb(snap, quoteAvail, effectiveGatePct, false, minIn, freshIds, quote, base);
       if (plan) {
         const scored = scoreArbOpportunity({
           source: "spread",
@@ -1929,96 +1916,8 @@ export function evaluateBot(input: BotInput): Decision {
       }
       for (const r of rejected) considered.push(`${r.reason}`);
 
-      // Controlled volume ONLY when nothing profitable exists. Same common
-      // gate — never "there is a trade, therefore trade." Flow-gated: no
-      // third-party flow evidence (or a spent echo budget), no tape.
-      const echoGate = volumeGateReason(input, risk, []);
-      if (echoGate) considered.push(`volume ${echoGate}`);
-      if (!dangerHold && risk.maxEchoLossPct > 0 && !echoGate && maxIn + 1e-12 >= minIn) {
-        const echo = findBestArb(snap, maxIn, -risk.maxEchoLossPct, true, minIn, undefined, quote, base);
-        if (echo) {
-          const echoPoolGate = volumeGateReason(input, risk, [echo.buyPool.id, echo.sellPool.id]);
-          if (echoPoolGate) {
-            considered.push(`volume ${echoPoolGate}`);
-          } else {
-            const opp = scoreArbOpportunity({
-              source: "volume",
-              intent: "volume",
-              plan: echo,
-              quoteUsd,
-              quoteAgeMs,
-              maxQuoteAgeMs,
-              snap,
-              balances: input.balances,
-              calibration: calOf("volume"),
-              regimeFactor: regW("volume"),
-            });
-            const why = rejectOpportunity(opp, oppGate);
-            if (why) {
-              considered.push(`volume ${why}`);
-            } else {
-              const costUsd = Math.max(0, echo.quoteIn - echo.quoteOut) * quoteUsd;
-              return {
-                kind: "arb",
-                arbKind: "volume",
-                plan: echo,
-                opportunity: opp,
-                reason: `Auto: no profitable action — volume echo #${echo.buyPool.id}${
-                  echo.sellPool.id === echo.buyPool.id ? " round-trip" : `→#${echo.sellPool.id}`
-                } · cost ${costUsd.toFixed(3)} · exec ${(opp.executionProbability * 100).toFixed(0)}%`,
-              };
-            }
-          }
-        }
-      }
-
-      // If no profitable candidate or atomic echo exists, let Auto use the
-      // same bounded multi-pool LEEF tape planner as Volume Maker. It tests a
-      // deterministic size ladder, ranks by net outcome, and remains under
-      // the session echo budget + exact venue min-out loss ceiling.
-      if (!dangerHold && !echoGate && risk.maxEchoLossPct > 0 && usdBounds.effectiveMaxUsd > 0) {
-        const tape = planLeefTape(snap, input.balances, {
-          minUsd: risk.minTradeUsd,
-          maxUsd: usdBounds.effectiveMaxUsd,
-          maxHops: hopsForStrategy("volume", risk.maxHops, now),
-          seed: now,
-          maxLossPct: risk.maxEchoLossPct,
-          base,
-          quote,
-        });
-        if (tape) {
-          const tapeGate = volumeGateReason(input, risk, tape.route.poolIds);
-          if (tapeGate) {
-            considered.push(`volume tape ${tapeGate}`);
-          } else {
-            const opp = scoreTapeVolumeOpportunity({
-              tape,
-              quoteAgeMs,
-              maxQuoteAgeMs,
-              snap,
-              balances: input.balances,
-              calibration: calOf("volume"),
-            });
-            const why = rejectOpportunity(opp, oppGate);
-            if (why) {
-              considered.push(`volume tape ${why} · net ${tape.netPct.toFixed(2)}%`);
-            } else {
-              return {
-                kind: "swap",
-                tokenIn: tape.tokenIn,
-                tokenOut: tape.tokenOut,
-                amountIn: tape.amountIn,
-                route: tape.route,
-                opportunity: opp,
-                minNetPct: -risk.maxEchoLossPct,
-                reason: `Auto: no profitable candidate — bounded LEEF volume tape ${tape.tokenIn}→${tape.tokenOut} · net ${tape.netPct.toFixed(2)}% · EV ${opp.expectedValueUsd.toFixed(4)}`,
-              };
-            }
-          }
-        } else {
-          considered.push("volume tape: no executable route within size/loss budget");
-        }
-      }
+      // Profit-only Auto: never fall back to fee-burning volume echoes or tape.
+      // Users who deliberately want Volume Maker must select it explicitly.
       return hold(`Auto scan${regTag}: ${considered.join(" · ") || "nothing in range"} — waiting`);
     }
     case "unleashed": {

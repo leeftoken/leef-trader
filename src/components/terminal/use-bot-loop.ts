@@ -15,6 +15,7 @@ import { isEconomicFailureReason } from "@/lib/wallet/trade-error";
 import { rejectionKey, RETRY_STORM_LIMIT } from "@/lib/leef/retry-storm";
 import { verifyGrowthExact } from "@/lib/leef/growth-engine";
 import { exactEntryVerdict, exactSwapVerdict } from "@/lib/leef/exact-gate";
+import { MIN_PROFIT_ARB_NET_PCT, settleRecoveredPnl, validateArbQuote } from "@/lib/leef/arb-guard";
 import { exceedsMaxPositionUsd, usdToTokenBounds } from "@/lib/leef/risk-usd";
 import { lastSnapshotTimings } from "@/lib/leef/snapshot";
 import {
@@ -357,11 +358,14 @@ async function quoteArbPlan(
   // never the bare symbol (clone tokens must not borrow the real one's route).
   const quoteId = `${plan.quoteToken.symbol.toLowerCase()}-${plan.quoteToken.contract}`;
   const baseId = `${plan.baseToken.symbol.toLowerCase()}-${plan.baseToken.contract}`;
+  const isProfitArb = minProfitPct >= 0;
+  // Tight buy-leg slippage on profit arbs keeps leftover base dust <=0.25%.
+  const buySlippage = isProfitArb ? Math.min(slippagePct, 0.25) : slippagePct;
   const buy = await fetchAlcorRouteCached({
     tokenInId: quoteId,
     tokenOutId: baseId,
     amount: plan.quoteIn,
-    slippagePct,
+    slippagePct: buySlippage,
     receiver: account,
   });
   const baseOut = parseAssetAmount(buy.output);
@@ -814,6 +818,31 @@ function pollUnknown(txid: string, context: UnknownRecoveryContext): void {
         }
         actualOut = assessment.actualOut;
         bot.applyRecoveredExecution(txid, assessment.nextPosition);
+        // Book realized P&L + volume/echo cost from confirmed on-chain transfers
+        // so the daily loss breaker, 3-loss auto-stop, and echo budget stay accurate.
+        const qMeta = metaOf(context.quote, context.snapshot);
+        const bMeta = metaOf(context.base, context.snapshot);
+        if (qMeta && bMeta) {
+          const isVol = context.strategy === "volume";
+          const recSettle = settleRecoveredPnl({
+            transfers: rec.transfers,
+            account: context.account,
+            quoteSymbol: qMeta.symbol,
+            quoteContract: qMeta.contract,
+            baseSymbol: bMeta.symbol,
+            baseContract: bMeta.contract,
+            snap: context.snapshot,
+            isVolume: isVol,
+          });
+          const eqNow = bot.stats.equity[bot.stats.equity.length - 1]?.usd ?? bot.stats.startEquityUsd;
+          bot.recordResult(recSettle.pnlUsd, eqNow + recSettle.pnlUsd, "live", {
+            lpFeesUsd: recSettle.lpFeesUsd,
+            platformFeeUsd: recSettle.platformFeeUsd,
+          });
+          if (isVol && recSettle.volumeUsd > 0) {
+            bot.recordVolume(recSettle.volumeUsd, recSettle.echoCostUsd);
+          }
+        }
       }
 
       const settled = await settleUnknownExecution(txid, actualOut);
@@ -1123,6 +1152,7 @@ async function runBotOnceInner(
     // Volume gate inputs: per-pool third-party flow + session echo budget.
     flowStates: volumeContext.flowStates,
     echoCostUsd: volumeContext.echoCostUsd,
+    consecutiveLosses: b.stats.consecutiveLosses ?? 0,
     force: opts?.force ?? null,
   });
 
@@ -2867,8 +2897,21 @@ async function runBotOnceInner(
           b.pushDecision({ kind: "hold", mode, reason, priceUsd: snap.leefUsd });
           return { kind: "hold", reason };
         }
-        if (!isEcho && plan.profitPct * 100 < b.risk.minEdgePct) {
-          const reason = `Alcor spread ${ (plan.profitPct * 100).toFixed(2)}% is below the ${b.risk.minEdgePct}% floor`;
+        const arbGuard = validateArbQuote({
+          quoteIn: plan.quoteIn,
+          quoteOut: plan.quoteOut,
+          baseOut: plan.quotedBase ?? plan.baseMid,
+          baseSold: plan.sellLegs?.reduce((s, l) => s + (parseAssetAmount(l.input) || 0), 0) ?? plan.baseMid,
+          buyPoolId: plan.buyPool.id,
+          sellPoolId: plan.sellPool.id,
+          buyLegs: plan.buyLegs ?? [],
+          sellLegs: plan.sellLegs ?? [],
+          snap: book,
+          minProfitPct: isEcho ? -b.risk.maxEchoLossPct : Math.max(MIN_PROFIT_ARB_NET_PCT, b.risk.minEdgePct, b.risk.minNetEdgePct),
+          allowSamePool: isEcho,
+        });
+        if (!arbGuard.ok) {
+          const reason = `Arb guardrail blocked — ${arbGuard.reason}`;
           b.setLastReason(reason);
           b.pushDecision({ kind: "hold", mode, reason, priceUsd: snap.leefUsd });
           return { kind: "hold", reason };
@@ -3009,7 +3052,10 @@ async function runBotOnceInner(
           ? realizedQuote * quoteMarkUsd
           : (plan.quoteOut - plan.quoteIn) * quoteMarkUsd;
       b.markTrade(adaptiveCooldownSec(b.risk.cooldownSec, b.strategy, pnlUsd));
-      b.recordResult(pnlUsd, equityUsd + pnlUsd, mode);
+      const arbNotionalUsd = plan.quoteIn * quoteMarkUsd;
+      const arbPlatFeeUsd = (feeInfo?.amount ?? plan.quoteOut * 0.00001) * quoteMarkUsd;
+      const arbLpFeeUsd = arbNotionalUsd * ((plan.buyPool.fee + plan.sellPool.fee) / 1_000_000);
+      b.recordResult(pnlUsd, equityUsd + pnlUsd, mode, { lpFeesUsd: arbLpFeeUsd, platformFeeUsd: arbPlatFeeUsd });
       // A successful execution breaks the consecutive-rejection run.
       b.clearRejectionStreak();
       // Calibration: the router-quoted edge vs what the chain actually paid.

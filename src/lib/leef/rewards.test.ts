@@ -83,7 +83,8 @@ describe("claimActionsFor + firewall", () => {
     expect(act("getreward", { incentiveId: -1, posId: 1 })).toThrow(/non-negative/);
     expect(act("getreward", { incentiveId: "1", posId: 1 })).toThrow(/non-negative/);
     expect(act("getreward", { incentiveId: 1, posId: 1, extra: 1 })).toThrow(/exactly/);
-    for (const n of ["stake", "unstake", "unstakepos", "lockpos", "transferpos", "withdraw"]) {
+    expect(act("stake", {})).toThrow(/exactly/);
+    for (const n of ["unstake", "unstakepos", "lockpos", "transferpos", "withdraw"]) {
       expect(act(n, {})).toThrow(/not allowed/);
     }
   });

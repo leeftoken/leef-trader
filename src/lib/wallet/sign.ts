@@ -10,6 +10,7 @@ import {
   delegateBwData,
   packAddLiquid,
   packAlcorGetReward,
+  packAlcorStake,
   packCollect,
   packDelegateBw,
   packRewarderClaim,
@@ -945,6 +946,8 @@ export async function signAndPushAddLiquidity(opts: {
   tickUpper: number;
   /** Slippage buffer for the min bounds, percent. */
   slippagePct: number;
+  /** Optional Alcor farm incentive ID + existing position ID to stake in the same transaction. */
+  stake?: { incentiveId: number; posId: number };
 }): Promise<{ txid: string }> {
   const owner = walletSession() ? String(walletSession()!.actor) : opts.account;
   const amountA = formatAsset(opts.amountA, opts.tokenA);
@@ -986,6 +989,16 @@ export async function signAndPushAddLiquidity(opts: {
         plain: { ...addData },
         dataBytes: packAddLiquid(addData),
       },
+      ...(opts.stake
+        ? [
+            {
+              contract: ALCOR_SWAP_CONTRACT,
+              name: "stake" as const,
+              plain: { incentiveId: opts.stake.incentiveId, posId: opts.stake.posId },
+              dataBytes: packAlcorStake(opts.stake),
+            },
+          ]
+        : []),
     ],
     policy: { extraTokens: [opts.tokenA, opts.tokenB] },
   });
@@ -1055,5 +1068,27 @@ export async function signAndPushRemoveLiquidity(opts: {
     permission: opts.permission,
     actions,
     policy: {},
+  });
+}
+
+/** Stake an Alcor LP position into an active farm (`swap.alcor::stake`). */
+export async function signAndPushStakePosition(opts: {
+  account: string;
+  permission: string;
+  incentiveId: number;
+  posId: number;
+}): Promise<{ txid: string }> {
+  const owner = walletSession() ? String(walletSession()!.actor) : opts.account;
+  return await dispatchActions({
+    account: owner,
+    permission: opts.permission,
+    actions: [
+      {
+        contract: ALCOR_SWAP_CONTRACT,
+        name: "stake",
+        plain: { incentiveId: opts.incentiveId, posId: opts.posId },
+        dataBytes: packAlcorStake({ incentiveId: opts.incentiveId, posId: opts.posId }),
+      },
+    ],
   });
 }

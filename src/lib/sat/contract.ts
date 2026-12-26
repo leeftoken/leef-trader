@@ -14,10 +14,12 @@ const ENV = (import.meta as { env?: Record<string, string | undefined> }).env ??
 /** Owner-chosen account (12 chars, created directly). Override with VITE_SAT_CONTRACT. */
 export const SAT_CONTRACT: string = ENV.VITE_SAT_CONTRACT || "smartatrader";
 export const SAT_TOKEN_CONTRACT: string = ENV.VITE_SAT_TOKEN_CONTRACT || "sattoken1111";
+export const SAT_STAKE_CONTRACT: string = ENV.VITE_SAT_STAKE_CONTRACT || "smartastake1";
 export const ALCOR_SWAP = "swap.alcor";
 
 export type Plan = { id: number; price: { quantity: string; contract: string }; days: number; active: number | boolean };
 export type Sub = { user: string; plan: number; expires: string | number };
+export type SatStakeRow = { owner: string; amount: string | number; pending_rewards?: string | number; unstake_amount?: string | number; unstake_ready?: number };
 export type Bucket = { balance: { quantity: string; contract: string }; day: number; spent_today: number };
 export type Split = { bucket: string; bps: number };
 export type LpRow = { id: number; pool_id: number; tick_lower: number; tick_upper: number; unlock: number; bucket: string };
@@ -43,6 +45,7 @@ export const readPlans = () => readTable<Plan>("plans");
 export const readSplits = () => readTable<Split>("splits");
 export const readLps = () => readTable<LpRow>("lps");
 export const readSub = async (user: string) => (await readTable<Sub>("subs", SAT_CONTRACT, SAT_CONTRACT, 1, user))[0] ?? null;
+export const readSatStake = async (owner: string) => (await readTable<SatStakeRow>("stakes", SAT_STAKE_CONTRACT, SAT_STAKE_CONTRACT, 1, owner))[0] ?? null;
 export async function readBuckets(names: string[]): Promise<Record<string, Bucket[]>> {
   const out: Record<string, Bucket[]> = {};
   for (const n of names) out[n] = await readTable<Bucket>("buckets", n);
@@ -84,4 +87,15 @@ export function toEpochSec(v: string | number): number {
 }
 export function lockYearsLeft(unlock: string | number, nowSec = Date.now() / 1000): number {
   return Math.max(0, (toEpochSec(unlock) - nowSec) / (365.25 * 86400));
+}
+
+/** Wallet-signed 1-click SAT reward compound (`smartastake1::compound { account }`). */
+export function buildCompoundSatAction(opts: { actor: string; permission?: string }): ActionSpec {
+  assertName(opts.actor);
+  return {
+    account: SAT_STAKE_CONTRACT,
+    name: "compound",
+    authorization: [{ actor: opts.actor, permission: opts.permission ?? "active" }],
+    data: { account: opts.actor },
+  };
 }

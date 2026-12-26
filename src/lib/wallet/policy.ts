@@ -45,7 +45,7 @@ export const MAX_SLIPPAGE_PCT = 3;
 const ALLOWED_SWAP_TO = new Set([ALCOR_SWAP_CONTRACT, DEFIBOX_SWAP, TACO_SWAP, NEFTY_SWAP]);
 
 /** The only actions this app may ever call on the AMM contract itself. */
-const ALCOR_AMM_ACTIONS = new Set(["addliquid", "subliquid", "collect", "getreward"]);
+const ALCOR_AMM_ACTIONS = new Set(["addliquid", "subliquid", "collect", "getreward", "stake"]);
 
 /** LEEF staking rewarder: `claim { user }` pays the caller's own rewards. */
 export const LEEF_REWARDER = "leefrewarder";
@@ -311,15 +311,15 @@ export function assertActionPolicy(
       if (owner && owner !== account) fail(`${action.name} owner "${owner}" ≠ signer`);
       const recipient = String(action.plain.recipient ?? "");
       if (recipient && recipient !== account) fail(`${action.name} pays "${recipient}" ≠ signer`);
-      if (action.name === "getreward") {
+      if (action.name === "getreward" || action.name === "stake") {
         // Incentive reward claim: pays the position owner (the contract
         // requires the owner's auth). Only well-formed ids, nothing else.
         const keys = Object.keys(action.plain).sort().join(",");
-        if (keys !== "incentiveId,posId") fail("getreward takes exactly incentiveId + posId");
+        if (keys !== "incentiveId,posId") fail(`${action.name} takes exactly incentiveId + posId`);
         for (const k of ["incentiveId", "posId"] as const) {
           const v = action.plain[k];
           if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
-            fail(`getreward ${k} must be a non-negative integer`);
+            fail(`${action.name} ${k} must be a non-negative integer`);
           }
         }
       }

@@ -27,7 +27,10 @@ continuously with no page refresh and no key re-import.
 - **Automated bot**: signal, mean reversion, spread arb, grid, DCA, volume
   maker, plus **Treasure growth** — name 1–5 assets to accumulate; the bot
   maximizes those token counts without destroying portfolio value, and HOLDs
-  (with a why) when the book does not offer enough expected growth.
+  (with a why) when the book does not offer enough expected growth. **Auto**
+  is profit-only: it does not fall back to a fee-burning echo. One-click
+  **Fee-Aware Grid** and **Dip DCA** presets, plus a Farm-Boost LP dry-run
+  preview, live on the bot desk. See [STRATEGIES](./docs/STRATEGIES.md).
 - **Rebalancer**: priority-ladder portfolio sweeps (dust consolidation + drift
   repair) as one atomic WAX transaction.
 - **Economic discipline**: every entry is sized and gated by a central cost
@@ -61,7 +64,9 @@ strategy signal
                          ONE submission; a timeout locks capital as
                          UNKNOWN with the known txid, never a duplicate
   → reconcile            actual transfers read back from the chain —
-                         positions and P&L settle from chain truth
+                         an unresolved tx stays locked until transfers,
+                         a quorum failure, or expiry absence proof
+                         settles it. See [TRADING ENGINE](./docs/TRADING_ENGINE.md)
   → calibration          predicted vs realized edge recorded per strategy
 ```
 

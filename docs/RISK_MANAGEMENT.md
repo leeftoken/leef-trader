@@ -13,6 +13,7 @@ the execution loop (`use-bot-loop.ts`). Both fail closed.
 | Session profit goal → stop | `goals.sessionGoalUsd` | 0 (off) |
 | Max drawdown → stop | `goals.maxDrawdownPct` | 10% |
 | Session loss → stop | `goals.maxSessionLossUsd` / `goals.maxDailyLossPct` | 3% of session-start equity (realized) |
+| Consecutive losses → stop | `goals.maxConsecutiveLosses` | 3 closed trades with negative P&L; a flat close does not reset the streak |
 | Cooldown | `risk.cooldownSec` (adaptive ×0.5–×1.5, floor 10s) | 30s |
 | Hourly trade cap | `risk.maxTradesHour` | 20 |
 | Position cap | `risk.maxPositionUsd` | $100 marked value |
@@ -20,8 +21,9 @@ the execution loop (`use-bot-loop.ts`). Both fail closed.
 | Entry impact cap | `risk.maxImpactPct` | 3% |
 | Min confidence (signal) | `risk.minConfidence` | 65% (+ 2-print confirmation) |
 | Min arb edge (on-chain floor) | `risk.minEdgePct` | 0.45% |
-| Min NET edge after all costs | `risk.minNetEdgePct` | 0.1% (WAX micro-edge: dust net wins count, but the floor is not zero) |
-| Volume echo loss budget (on-chain) | `risk.maxEchoLossPct` | 1.5% |
+| Min NET edge after all costs | `risk.minNetEdgePct` | 0.15% |
+| Volume echo loss budget (on-chain) | `risk.maxEchoLossPct` | 0 (Volume Maker is opt-in; a positive budget is required before an echo can run) |
+| Volume flow gate | `risk.volumeFlowGateMin` | 15 minutes of third-party flow; volume intents only |
 
 These are the shipped defaults. The desk can tighten every one of them —
 the values above are the floor the engine enforces, not a claim that looser
@@ -53,9 +55,19 @@ is safer.
 ## Reconciliation
 
 After broadcast, the loop fetches the transaction from Hyperion and reads the
-**actual** transfers. `confirmed` → positions/P&L use chain truth;
-`failed` → treated as no-trade; `unknown` → **never blind-retried** (the tx
-may still land — the next wallet sync corrects balances).
+**actual** transfers. `confirmed` → positions/P&L use chain truth, including
+a delayed `pollUnknown` close (`settleRecoveredPnl`);
+`failed` → treated as no-trade and the capital lock releases; `unknown` →
+**never blind-retried**. The router estimate is not the fill. The lock
+stays until chain transfers, a quorum failure, or an expiry absence proof
+settles it, or the operator force-clears it from the bot desk. Wallet sync
+does not clear the lock. See
+[Live capital recovery](./TRADING_ENGINE.md#live-capital-recovery).
+
+Profit arbs are re-checked by `validateArbQuote` after the exact Alcor
+quote: no same-pool or overlapping round trip, no ≥1% fee pool unless the
+gross spread is above 1.5%, and a post-fee net of at least 0.15%. Volume
+echoes may use a same-pool round trip, and only inside `maxEchoLossPct`.
 
 ## Emergency stop
 
@@ -76,5 +88,5 @@ live balances are separate maps in the wallet store.
   open positions persist on-chain but unmanaged. A 24/7 worker is PLANNED.
 - Drawdown/goal guards evaluate on the current book's USD marks, not on
   settled chain balances between cycles.
-- There is no global daily-loss budget yet (PLANNED); per-position stops and
-  the session drawdown cap are the current backstops.
+- The session loss stop and the 3-loss streak are the session backstops.
+  There is no calendar-day loss budget separate from `maxDailyLossPct`.

@@ -4,23 +4,16 @@ LEEF Trader targets WAX/Antelope micro-liquidity books. The engine must support 
 
 ## Default WAX profile
 
-Untouched WAX/LEEF saves from bot-store v15 migrate to the bounded WAX Micro Active profile. Fresh installs retain the standard DEFAULT_RISK profile unless the user selects WAX Micro Active:
+Fresh installs use `DEFAULT_RISK`: `maxEchoLossPct` 0, `minNetEdgePct` 0.15, and a 15-minute volume flow gate. Selecting **WAX Micro Active** or **WAX High Activity** keeps that profit-only floor and changes pacing only. Current values are in [CONFIGURATION](./CONFIGURATION.md#wax-risk-profiles). Users can also select Conservative, Balanced, or Standard.
 
-- 10-second book polling and cooldown, with a 60 execution-attempts-per-hour cap.
-- 4% directional price-impact ceiling and 0.8% slippage tolerance.
-- 55% engine confidence floor and 0.2% directional edge floor.
-- Up to 4 configured route hops (the Volume Maker path itself is capped at 3).
-- 7.5% maximum pool-share sizing.
-- 1.5% maximum loss per volume echo, with the existing $5 session echo budget and account-level drawdown/daily-loss breakers.
-
-A saved profile is migrated only when it exactly matches the untouched previous WAX defaults. Customized risk settings are preserved. Fresh installs do not silently receive the higher-activity profile. Users can select Conservative, Balanced, Standard, or WAX Micro Active.
+`shouldUpgradeLegacyWaxDefaults` rewrites a save only when every listed knob still matches the pre-guardrail profile (impact 3%, cooldown 30s, 20 trades/hour, slippage 0.6%, confidence 65, edge 0.45%, echo loss 1.5%, flow gate 0, echo budget $5, net edge 0, quote age 45s, 4 hops, pool share 5%). Any customized knob is left alone. Fresh installs are not silently switched to WAX High Activity.
 
 ## Volume selection
 
 - Volume Maker evaluates a deterministic size ladder for each supported holding rather than sampling one pseudo-random size per token.
 - It ranks clips by expected net USD after route fees, impact and executable exit checks. Notional is only a tie-breaker.
 - Auto is an opportunity selector, not an implicit Grid strategy: it does not create an unanchored grid-seed buy. The explicit Grid strategy owns seed entries.
-- The Auto strategy first selects a positive expected-value candidate. If none exists, it may try a bounded atomic echo, then a bounded multi-pool LEEF tape clip. The tape is still subject to the session echo budget and exact on-chain min-out floor.
+- Auto selects a positive expected-value candidate and HOLDs when none exists. It does not try a volume echo or a LEEF tape clip. Volume Maker is the explicit fee-burn strategy, and the desk shows a warning while it is selected.
 - Multi-hop routes are never approved from oracle marks alone; the planner compares the executable reverse route to reject phantom mark-based gains.
 - The live executor re-quotes through Alcor and validates exact transfer settlement. A planner estimate is never treated as a fill.
 
@@ -58,6 +51,8 @@ Run the planner and risk-profile unit tests, full typecheck/lint/test/build suit
 - The lock also carries a bounded, non-secret copy of the exact bot candidate (action, token identities, amount, pool IDs and market marks). If a reload happens after the transaction ID is persisted but before the journal row is written, recovery may reconstruct only the pending execution row from that candidate; actual position changes still require exact on-chain transfer evidence.
 - Once the exact transfer is confirmed and the bot's position/statistics updates are persisted, the lock records `stateApplied=true` before writing the execution Journal row. If a reload loses that row, recovery reconstructs a confirmed row and completes the lock without applying the same fill to the position twice.
 - Anchor/Cloud Wallet performs signing and broadcast outside the app. A definitive user cancellation releases the in-flight signing lock; an ambiguous wallet error with no transaction ID remains blocked.
-- A txid-less interrupted lock can only be released through the Bot Desk's two-step operator acknowledgement after checking the **same WAX account's** activity from the recorded start time. A lock with a txid still requires transaction reconciliation; malformed lock storage is never self-clearable.
-- A session-key broadcast timeout records the known transaction ID but never unlocks inside the signer. The bot loop first appends the exact unresolved execution, then read-only recovery verifies the transfers, applies the position update idempotently, settles the journal, and only then releases live capital.
-- The recovery acknowledgement is an explicit user attestation, not an automated proof that no transaction landed. When history is incomplete or ambiguous, keep the lock and escalate for transaction-state review.
+- A txid-less interrupted lock (`blockedCause: "interrupted-signing"`) is released by the Bot Desk's two-step acknowledgement after checking the **same WAX account's** activity from the recorded start time. That confirmation refuses a txid lock and a malformed record.
+- A lock with a txid is released by transfer reconciliation, by a quorum failure, or automatically once its real expiration (session key: 90s; otherwise a 120s fallback) plus a 60s indexer buffer has passed and two Hyperion hosts report a clean not-found. Details: [Live capital recovery](./TRADING_ENGINE.md#live-capital-recovery).
+- **Force clear lock** is a second click on the same card. It releases `broadcasted`, `reconciling`, `unknown`, and `blocked` (including `corrupt-storage`) without indexer proof and journals a manual override. It does not book a fill. Do not use it when waxblock shows the trade; use Inspect & reconcile. Do not delete `leef-live-capital-lock-v1` — that skips the journal.
+- A session-key broadcast timeout records the known transaction ID but never unlocks inside the signer. The bot loop first appends the exact unresolved execution, then read-only recovery verifies the transfers, applies the position update idempotently, books recovered P&L from those transfers, settles the journal, and only then releases live capital. A dropped broadcast that never lands takes the absence path above instead of booking a zero fill.
+- The interrupted-signing acknowledgement is an explicit user attestation, not an automated proof that no transaction landed. When history is incomplete or ambiguous and waxblock does not show the trade, force-clear is the audited escape; otherwise keep the lock.

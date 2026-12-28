@@ -85,6 +85,12 @@ local model never authorizes a live trade.
   payload is never blindly re-broadcast (an HTTP timeout does not mean the
   transaction wasn't accepted). There is exactly one submission attempt;
   every uncertain outcome is resolved by reconciliation, not a retry.
+  The recorded expiration (90s for a session key, or a 120s fallback when
+  the wallet did not return one) plus a 60s indexer buffer is the earliest
+  a dropped broadcast can be treated as never executed. Wallet sync does
+  not release that lock. The phases, quorum rules, absence proof, and desk
+  steps are in
+  [Live capital recovery](./TRADING_ENGINE.md#live-capital-recovery).
 - Wallets: Wharfkit SessionKit with Cloud Wallet + Anchor plugins. The wallet
   prompts per transaction (Cloud Wallet whitelisting of the swap transfers
   enables hands-free use).

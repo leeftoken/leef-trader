@@ -34,10 +34,23 @@ list is signed only when every action is one of:
 3. a **reward claim**: `leefrewarder::claim { user }` with `user` = the signing
    account (no other fields), or `swap.alcor::getreward { incentiveId, posId }`
    with well-formed non-negative integer ids (the contract pays the position
-   owner and requires the owner's auth). Farm management actions (`stake`,
-   `unstake`, `lockpos`, `transferpos`, `withdraw`, …) stay refused. When using
-   a linked `trade` permission, add `linkauth` for `leefrewarder::claim` and
-   `swap.alcor::getreward` to use the Rewards card.
+   owner and requires the owner's auth); or
+4. an **Alcor farm stake** with the same id shape: `swap.alcor::stake`
+   `{ incentiveId, posId }`, or `swap.alcor::stakelastpos { incentiveId }`
+   (the live ABI for staking the position just created by `addliquid` in
+   the same transaction). `unstake`, `lockpos`, `transferpos`, and
+   `withdraw` stay refused; or
+5. a **SAT compound**, and only as exactly two actions in that order:
+   `smartastake1::claim { owner }` for the signing account, then
+   `sattoken1111::transfer` of a 4-decimal `SAT` quantity to
+   `smartastake1` with memo `stake`. A lone claim, `smartastake1::compound`,
+   or a SAT transfer inside any other action list is refused.
+
+When using a linked `trade` permission, add `linkauth` for
+`leefrewarder::claim`, `swap.alcor::getreward`, `swap.alcor::stake`,
+`swap.alcor::stakelastpos`, and `smartastake1::claim` before those desks
+can sign with that permission. The SAT restake also needs
+`sattoken1111::transfer` linked.
 
 Anything else throws before a signer is invoked. A UI or strategy bug cannot
 become an arbitrary on-chain action.

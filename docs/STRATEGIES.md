@@ -116,12 +116,16 @@ named assets. See [below](#treasure-growth--dont-trade-pairs-grow-assets).
   plus signal line to be defined before the vote is trusted.
 - `MIN_LEEF_BACKING = 1,000,000` LEEF (`amm.ts`) — pools thinner than this
   misquote routes and can't absorb even micro clips.
-- `maxEchoLossPct = 1.5%` default — two 0.3% fee tiers plus impact typically
-  cost 0.6–1.5%; below that the echo would always revert.
-- `minNetEdgePct = 0.1%` default — WAX micropayments: dust net wins count,
-  but the floor is not zero; the engine still refuses negative-EV
-  directional entries. Volume is gated by `maxEchoLossPct` (LP-fee budget)
-  plus the flow gate below, not by a dollar profit floor.
+- `maxEchoLossPct = 0` default — Auto and the profit presets do not buy
+  volume. A positive budget is required before Volume Maker or an Unleashed
+  echo can run. Two 0.3% fee tiers plus impact typically cost 0.6–1.5%, so
+  a non-zero budget is an explicit fee spend.
+- `minNetEdgePct = 0.15%` default — directional entries and profit arbs
+  must clear this after modeled costs. Profit arbs also refuse a post-fee
+  net below 0.15% (`MIN_PROFIT_ARB_NET_PCT`), a same-pool round trip, and
+  a ≥1% fee pool unless the gross spread is above 1.5%.
+- `maxConsecutiveLosses = 3` — three closed trades with negative P&L stop
+  the bot. A zero-P&L close does not reset the streak; a winner does.
 - `maxQuoteAgeSec = 45s` — the book refreshes every 30s; 45s tolerates
   exactly one missed pull, then fails closed. Freshness keys off
   `max(fetchedAt, spotAt)` (fix F0): a hot pool re-read from chain 2s ago
@@ -130,11 +134,12 @@ named assets. See [below](#treasure-growth--dont-trade-pairs-grow-assets).
   the bound is per-pool: arb requires both legs hot, the volume gate needs
   per-pool third-party flow, and the exact-quote gate re-reads the involved
   rows from chain before signing.
-- `volumeFlowGateMin = 10` — volume intents (echo, volume, volume-x tape)
+- `volumeFlowGateMin = 15` — volume intents (echo, volume, volume-x tape)
   require a THIRD-PARTY swap on every involved pool within this window and
   FAIL CLOSED to HOLD when flow data is unavailable. On a chain where the
   median swap is $0.005 and pools see 45-minute droughts, printing tape on
   a dead book buys nothing. Flow never gates profit intents (arb, signal…).
+  `0` disables the gate; the echo budget still applies.
 - `echoBudgetUsd = $5` — session cap on `stats.echoCostUsd`; once spent,
   volume intents stop until the session resets.
 - `minConfidence = 65` + 2-print confirmation — on dead books the price
@@ -159,17 +164,17 @@ bot stats. Per the project philosophy, volume is never the objective
 function — the budget exists so volume, when it happens, is bought at a
 known, bounded price.
 
-**Flow gate (2026-09 discipline pass).** Echoes/tape additionally require
-evidence the book is alive: a third-party swap on every involved pool within
-`volumeFlowGateMin` minutes (default 10), with the bot's own swaps excluded
-from the flow tracker, and a session echo budget (`echoBudgetUsd`, default
-$5) that stops volume intents once spent. No flow data → FAIL CLOSED to
-HOLD. This applies to volume intents only; profit intents (arb, signal,
-meanrev, grid, path/cycle, growth) are never flow-gated. Unleashed keeps
-its wide candidate mix but routes every candidate through the same scoring
-+ reject gate as Auto and picks the highest expected value — the dice are
-gone; the only admissible volume intent there is a flow-gated,
-spread-funded (net ≥ 0) echo.
+**Flow gate.** Echoes/tape additionally require evidence the book is alive:
+a third-party swap on every involved pool within `volumeFlowGateMin` minutes
+(default 15), with the bot's own swaps excluded from the flow tracker, and a
+session echo budget (`echoBudgetUsd`, default $5) that stops volume intents
+once spent. No flow data → FAIL CLOSED to HOLD. This applies to volume
+intents only; profit intents (arb, signal, meanrev, grid, path/cycle,
+growth) are never flow-gated. Auto never selects a volume echo. Unleashed
+keeps its wide candidate mix but routes every candidate through the same
+scoring + reject gate as Auto and picks the highest expected value — the
+dice are gone; the only admissible volume intent there is a flow-gated,
+spread-funded (net ≥ 0) echo, and only when `maxEchoLossPct > 0`.
 
 ## Predicted vs realized edge (calibration)
 
@@ -234,8 +239,20 @@ The engine never promises that the token will grow. It continuously seeks
 positive expected target growth and chooses HOLD when the book does not
 offer a sufficiently strong opportunity.
 
+## One-click presets
+
+The bot desk writes these into the persisted strategy and risk. They do
+not bypass the exact-quote gate or the policy firewall.
+
+| Preset | What it sets | Constraint |
+|---|---|---|
+| Fee-Aware Grid | strategy `grid`, `maxEchoLossPct` 0, `minNetEdgePct` at least 0.15 | step is `max(2.5, 2 × live pool fee + 1.9)` percent. Disabled until the selected pool has a live fee. |
+| Dip DCA | strategy `dca`, `maxEchoLossPct` 0 | slippage ≤ 0.6%, impact ≤ 2%, cooldown ≥ 60s, at most 6 trades/hour |
+| Farm-Boost LP Preview | nothing persisted | dry run of the selected pool: 50/50 split, fee-aligned ticks, fee-APR yield, worst-case entry cost. Farm incentive APR is not in the snapshot. The button does not sign. |
+
 ## Adaptive cooldown
 
-`adaptiveCooldownSec`: spread/volume re-arm at 0.5× base (atomic round trips
-are self-contained), DCA at 2× (slow by design), any strategy at 1.5× after
-a losing trade. Hard floor: 10s — matches the Live book pull.
+`adaptiveCooldownSec`: spread, volume, and Unleashed re-arm at 0.5× base
+(atomic round trips are self-contained), Treasure growth at 0.75×, DCA at
+20× (about 10 minutes at the 30s default), any strategy at 1.5× after a
+losing trade. Hard floor: 10s — matches the Live book pull.

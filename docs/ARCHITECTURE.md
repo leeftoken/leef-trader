@@ -34,7 +34,7 @@ Status: reflects the code as it exists today.
 ├─────────────────────────────────────────────────────────────┤
 │ STRATEGY ENGINE  (src/lib/leef/bot-engine.ts)               │
 │   evaluateBot(): gates → scans → position mgmt → entries    │
-│   6 strategies produce Decision objects                     │
+│   strategies produce Decision objects (Auto is profit-only) │
 ├─────────────────────────────────────────────────────────────┤
 │ ECONOMIC CORE                                                │
 │   cost-model.ts  TradeCostModel — one authoritative cost     │
@@ -74,7 +74,10 @@ suspension resync) and [WAX](./WAX.md) for chain specifics.
    Alcor router and floor-checked against their on-chain memo min-outs.
 5. Live execution passes the policy firewall, signs (session key or external
    wallet), broadcasts exactly once, then reconciles via RPC + Hyperion —
-   the recorded fill is the chain's actual transfers, not the quote.
+   the recorded fill is the chain's actual transfers, not the quote. An
+   unresolved broadcast keeps the `trade-cycle` capital lock until that
+   reconciliation, a quorum failure, or an expiry absence proof succeeds;
+   see [Live capital recovery](./TRADING_ENGINE.md#live-capital-recovery).
 6. Everything lands in the decision journal (`store/bot.ts`), including
    predicted-vs-realized edge per strategy.
 7. Between API pulls, the engine's on-chain spot loop patches hot pools from
@@ -102,8 +105,9 @@ Consolidation rules that protect this invariant (audit-driven):
 - **Mark-based improvement is not profit**: next-action paths claiming a
   profit at oracle marks must survive a route-implied exit-price check
   (executable sell-back vs mark, tolerance = two-way costs + 3%).
-- **minNetEdgePct default is a real hurdle (0.1%)** — "sufficiently
-  profitable after uncertainty", not "technically non-negative".
+- **minNetEdgePct default is a real hurdle (0.15%)** — "sufficiently
+  profitable after uncertainty", not "technically non-negative". Auto
+  does not fall through to a fee-burning echo when nothing clears it.
 - **Every gate verdict journals the local CP model's output AND the venue's
   exact output** — the model↔venue drift metric on the Evidence desk is the
   live answer to whether tick-level CLMM discovery is ever worth building.

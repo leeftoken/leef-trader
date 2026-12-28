@@ -2,6 +2,12 @@
 
 All notable changes to LEEF Trader. Dates are commit-era, not release tags.
 
+## Unreleased — docs: presets, SAT tiers, and firewall
+
+- Document Fee-Aware Grid, Dip DCA, and the Farm-Boost LP dry-run preview.
+- Document SAT Free / Staker / Pro resolution and the claim-then-restake compound.
+- Correct the policy docs: `stake` and `stakelastpos` are allowlisted; Auto no longer falls back to a volume echo; the bot stops after 3 consecutive losing trades.
+
 ## Unreleased — Jev in control (optimization)
 
 Jev (TypeSafe System One) now steers an eligible engine candidate with a

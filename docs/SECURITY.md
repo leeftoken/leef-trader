@@ -20,8 +20,8 @@
 ## Transaction policy firewall
 
 `wallet/policy.ts` — `assertActionPolicy` runs inside `dispatchActions`, the
-single funnel for ALL signing paths (session key, WCW, Anchor). An action
-list is signed only when every action is one of:
+funnel for session-key, Cloud Wallet, and Anchor trades that go through the
+trading signers. An action list is signed only when every action is one of:
 
 1. a token `transfer` from the signing account **to `swap.alcor`**, whose
    quantity's symbol + contract + precision match the verified token catalog
@@ -34,13 +34,28 @@ list is signed only when every action is one of:
 3. a **reward claim**: `leefrewarder::claim { user }` with `user` = the signing
    account (no other fields), or `swap.alcor::getreward { incentiveId, posId }`
    with well-formed non-negative integer ids (the contract pays the position
-   owner and requires the owner's auth). Farm management actions (`stake`,
-   `unstake`, `lockpos`, `transferpos`, `withdraw`, …) stay refused. When using
-   a linked `trade` permission, add `linkauth` for `leefrewarder::claim` and
-   `swap.alcor::getreward` to use the Rewards card.
+   owner and requires the owner's auth); or
+4. an **Alcor farm stake**: `swap.alcor::stake` with exactly non-negative
+   integer `incentiveId` and `posId`, or `swap.alcor::stakelastpos` with
+   exactly non-negative integer `incentiveId` (used to stake the position
+   just created by `addliquid` in the same transaction); or
+5. a **SAT compound**: exactly `smartastake1::claim { owner }` for the
+   signing account, followed by `sattoken1111::transfer` to `smartastake1`
+   with memo `stake` and a 4-decimal SAT quantity. A standalone claim, a
+   standalone restake, or `smartastake1::compound` is refused.
 
-Anything else throws before a signer is invoked. A UI or strategy bug cannot
-become an arbitrary on-chain action.
+   Other farm management actions (`unstake`, `lockpos`, `transferpos`,
+   `withdraw`, …) stay refused. When using a linked `trade` permission, add
+   `linkauth` for `leefrewarder::claim`, `swap.alcor::getreward`, and any
+   stake action the account should be allowed to sign.
+
+Token transfers are not limited to `swap.alcor`: the firewall also allows
+the other allowlisted AMMs, the platform-fee transfer, and the SAT restake
+transfer described above. Anything else throws before a signer is invoked.
+A UI or strategy bug cannot become an arbitrary on-chain action on this path.
+
+The SAT desk's subscription and compound buttons call the connected WharfKit
+session directly. See [SAT CONTRACT](./SAT-CONTRACT.md).
 
 ## Token identity
 

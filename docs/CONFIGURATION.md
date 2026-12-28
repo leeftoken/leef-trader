@@ -15,6 +15,7 @@ default. Nothing secret is ever stored.
 | `maxDrawdownPct` | 10 | Stop the bot when session equity drawdown exceeds this %. 0 = off (unsafe). |
 | `maxSessionLossUsd` | 0 (derive) | Stop the bot when session **realized** P&L reaches −this USD. 0 = use `maxDailyLossPct`. |
 | `maxDailyLossPct` | 3 | Session loss stop as % of session-start equity (when `maxSessionLossUsd` is 0). Persists across stop/start until stats are reset. 0 = off (unsafe). |
+| `maxConsecutiveLosses` | 3 | Stop the bot after this many consecutive losing closed trades. A winning close resets the streak. 0 = off. |
 
 ## Bot risk (`risk`, defaults in `DEFAULT_RISK`)
 

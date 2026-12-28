@@ -13,6 +13,7 @@ the execution loop (`use-bot-loop.ts`). Both fail closed.
 | Session profit goal → stop | `goals.sessionGoalUsd` | 0 (off) |
 | Max drawdown → stop | `goals.maxDrawdownPct` | 10% |
 | Session loss → stop | `goals.maxSessionLossUsd` / `goals.maxDailyLossPct` | 3% of session-start equity (realized) |
+| Consecutive losses → stop | `goals.maxConsecutiveLosses` | 3 (0 = off). A win resets the streak |
 | Cooldown | `risk.cooldownSec` (adaptive ×0.5–×1.5, floor 10s) | 30s |
 | Hourly trade cap | `risk.maxTradesHour` | 20 |
 | Position cap | `risk.maxPositionUsd` | $100 marked value |
@@ -40,10 +41,11 @@ is safer.
 
 1. **WAX resource preflight** — refuse to sign when CPU > 95%, NET > 98% or
    RAM > 98% used (`waxResourceBlock`). The hold reason names the resource.
-2. **Policy firewall** (`wallet/policy.ts`) — every action list is validated
-   before a signer sees it: allowlisted contracts (`swap.alcor` + verified
-   token contracts), transfer receiver must be `swap.alcor`, swap memos must
-   pay the signing account, token contract+precision must match the catalog.
+2. **Policy firewall** (`wallet/policy.ts`) — `dispatchActions` validates
+   every action list before a signer sees it: allowlisted contracts, swap
+   memos that pay the signing account, and token contract+precision that
+   match the catalog. Allowed extras include Alcor `stake` / `stakelastpos`
+   and the paired SAT claim + restake. See [SECURITY](./SECURITY.md).
 3. **Arb floor** — the sell legs' on-chain min-outs must sum to at least
    `stake × (1 + floor)`, verified on the actual memos twice (loop + signer).
 4. **Min-out guards** — every swap memo carries `minReceived` from the

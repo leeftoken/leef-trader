@@ -31,7 +31,7 @@ makes the bot testable and the desk's dry-run preview possible.
 
 Decision kinds: `buy` (sized entry with edge verdict), `sell` (exit),
 `arb` (atomic plan), `hold` (do nothing — a successful outcome), `stop`
-(session goal / drawdown reached).
+(session goal, drawdown, realized session loss, or consecutive-loss limit).
 
 ## Desk preview parity
 

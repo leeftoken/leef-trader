@@ -28,6 +28,13 @@ continuously with no page refresh and no key re-import.
   maker, plus **Treasure growth** — name 1–5 assets to accumulate; the bot
   maximizes those token counts without destroying portfolio value, and HOLDs
   (with a why) when the book does not offer enough expected growth.
+  Auto is profit-only: it does not fall back to a volume echo. The bot desk
+  also has one-click **Fee-Aware Grid** and **Dip DCA** presets, plus a
+  **Farm-Boost LP** dry-run preview. See [STRATEGIES](./docs/STRATEGIES.md).
+- **SAT desk**: live Free / Staker / Pro badge from `smartastake1` stake and
+  `smartatrader` subscription, and a 1-click compound that claims SAT rewards
+  and restakes them. SAT contracts are not independently audited. See
+  [SAT CONTRACT](./docs/SAT-CONTRACT.md).
 - **Rebalancer**: priority-ladder portfolio sweeps (dust consolidation + drift
   repair) as one atomic WAX transaction.
 - **Economic discipline**: every entry is sized and gated by a central cost

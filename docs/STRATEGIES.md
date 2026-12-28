@@ -97,6 +97,62 @@ output, execution input, and the on-chain protected floor.
 **Treasure growth** is different: it does not trade a pair. It grows 1–5
 named assets. See [below](#treasure-growth--dont-trade-pairs-grow-assets).
 
+## One-click presets
+
+The bot desk has three controls under **1-Click Profitable Presets**
+(`src/lib/leef/presets.ts`). They change strategy and risk settings, or show
+a preview. They do not skip the net-edge gate, the exact-quote gate, or the
+policy firewall. Risk settings stay locked while the bot is running, and the
+Fee-Aware Grid and Dip DCA buttons are disabled in that state.
+
+### Fee-Aware Grid
+
+Sets strategy to `grid` and rewrites risk from the **selected pool's live fee**:
+
+- `gridStepPct` = `max(2.5, feePct × 2 + 1.9)`, so a 0.30% pool steps 2.5%
+  and a 1.00% pool steps 3.9%.
+- `maxEchoLossPct` = 0
+- `minNetEdgePct` = at least 0.15
+- `cooldownSec` = at least 30
+- `maxTradesHour` = at most 12
+
+The button stays disabled when the selected pool has no usable fee. It does
+not assume the old 0.30% default.
+
+### Dip DCA
+
+Sets strategy to `dca` for one-way accumulation:
+
+- `maxEchoLossPct` = 0
+- `slippage` = at most 0.6
+- `maxImpactPct` = at most 2
+- `cooldownSec` = at least 60
+- `maxTradesHour` = at most 6
+
+Existing tighter values are kept. The preset does not place an order by itself.
+
+### Farm-Boost LP preview
+
+**Farm-Boost LP Preview** is a dry run. It does not add liquidity and does
+not stake. The preview uses the selected pool from the live snapshot: pool
+id, pair, fee, tick spacing, and the tick derived from `sqrtPriceX64`. If
+that pool is missing or has no usable sqrt price, the button stays disabled.
+It does not substitute pool 217 or a hardcoded tick.
+
+Defaults: notional = `max(10, risk.maxPositionUsd)`, range ±35% (clamped to
+10–80%). Ticks are aligned to the pool's live tick spacing, or to the fee-tier
+spacing when the snapshot has none (500 ppm → 10, 3000 ppm → 60, otherwise
+200). The 50/50 split, worst-case entry fee, daily/monthly yield, and
+breakeven days are estimates. Yield uses that pool's live **fee APR only**.
+Farm incentive APR is not in the snapshot, so the preview says it is omitted.
+
+The signing helpers can stake a farm position: `signAndPushStakePosition`
+calls `swap.alcor::stake { incentiveId, posId }`, and
+`signAndPushAddLiquidity` can append `swap.alcor::stakelastpos { incentiveId }`
+so a newly created position is staked in the same transaction. The current
+liquidity desk add flow does not pass a farm incentive, and the Farm-Boost
+button does not call those helpers.
+
 ## Strategy matrix
 
 | Strategy | Entry logic | Exit logic | Cost awareness | Liquidity awareness | Verdict |
@@ -104,8 +160,8 @@ named assets. See [below](#treasure-growth--dont-trade-pairs-grow-assets).
 | Signal rider | 7-indicator vote (BB/MACD/RSI/EMA/Stoch/VWAP) flips bullish with confidence ≥ `minConfidence` (65) **on two consecutive prints** | vote flips sell, TP, SL, trailing | ✅ full cost model via NetEdgeEngine | ✅ impact cap + edge sizing | KEEP (edge-gated since Phase 2b) |
 | Mean reversion | RSI ≤ 30 **and** %B ≤ 0.1 (tag of the lower band) **and** BB width ≥ 2× round-trip cost | RSI ≥ 62 or %B ≥ 0.9, plus guards | ✅ expected move = 70% of measured distance to midline | ✅ same | KEEP |
 | Spread arb | two WAX books diverge ≥ `minEdgePct` (0.45%) + slippage headroom; **both legs must be hot/fresh pools** | atomic — same transaction | ✅ exact: Alcor CLMM re-quote, on-chain min-out floor | ✅ router legs carry real depth | KEEP (floor now enforced on the actual memos) |
-| Grid stepper | price drops one adaptive step below the anchor (step sized off the **book's actual fee tier**, not a hardcoded 0.3%) | price rises one step above the anchor sell | ✅ expected = 80% of one step vs round-trip costs | ✅ same | KEEP |
-| DCA accumulator | every ~5 min (20× adaptive cooldown) until position cap; **refuses clips when the accumulated bag's exit route already exceeds the impact cap** | TP / SL / trailing | ✅ entries still must clear net edge | ✅ same + exit-impact preflight | KEEP |
+| Grid stepper | price drops one adaptive step below the anchor (step sized off the **book's actual fee tier**, not a hardcoded 0.3%). The Fee-Aware Grid preset raises the step to at least 2.5% from the selected pool's live fee | price rises one step above the anchor sell | ✅ expected = 80% of one step vs round-trip costs | ✅ same | KEEP |
+| DCA accumulator | every ~5 min (20× adaptive cooldown) until position cap; **refuses clips when the accumulated bag's exit route already exceeds the impact cap**. The Dip DCA preset sets one-way risk (`maxEchoLossPct` 0, longer cooldown, fewer trades per hour) | TP / SL / trailing | ✅ entries still must clear net edge | ✅ same + exit-impact preflight | KEEP |
 | Volume maker | atomic WAX→LEEF→WAX echo when round-trip cost ≤ `maxEchoLossPct` **and third-party flow is fresh (≤ `volumeFlowGateMin`) and the `$` echo budget is unspent** | atomic — same transaction | ✅ exact quote + on-chain loss-budget floor | ✅ router legs | KEEP (flow-gated + budget-bounded; not wash trading — see below) |
 | Unleashed | widest candidate mix (arb, echo, tape, next-hop, signal, meanrev) **EV-ranked through the shared opportunity gate — never random**; admissible = profit intents + flow-gated spread-funded echoes | per-candidate exits | ✅ every candidate is scored (`selectBestOpportunity`) or dropped | ✅ same | KEEP (identity = breadth, not dice) |
 | Treasure growth | maximize 1–5 target token counts from whatever you hold (direct, multi-hop, cycle); **regime-weighted, ≥5pp mix gap to convert** | HOLD unless expected target growth clears the firewall | ✅ fees, impact, value-drop cap, harvest floor | ✅ exec probability + impact cap | KEEP (objective = target units, not USD) |

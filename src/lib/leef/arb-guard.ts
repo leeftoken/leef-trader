@@ -236,3 +236,107 @@ export function settleRecoveredPnl(opts: {
 
   return { pnlUsd, volumeUsd, echoCostUsd, lpFeesUsd, platformFeeUsd };
 }
+
+export type RecoveredFillPnl = {
+  /** When false, the confirmed-path rules say this fill is not a closed trade. */
+  book: boolean;
+  pnlUsd: number;
+  volumeUsd: number;
+  echoCostUsd: number;
+  lpFeesUsd: number;
+  platformFeeUsd: number;
+};
+
+const NO_RECOVERED_PNL: RecoveredFillPnl = {
+  book: false,
+  pnlUsd: 0,
+  volumeUsd: 0,
+  echoCostUsd: 0,
+  lpFeesUsd: 0,
+  platformFeeUsd: 0,
+};
+
+/**
+ * Realized USD P&L for a recovered live fill.
+ *
+ * Confirmed buys open or add to a position and do not book realized P&L.
+ * Confirmed sells book proceeds minus the saved entry cost. Mark-to-market
+ * of the swap (`settleRecoveredPnl`) is the wrong number for those actions:
+ * a recovered losing sell looks flat, so the daily-loss and consecutive-loss
+ * stops never see the loss.
+ */
+export function recoveredFillPnlUsd(opts: {
+  action: string | undefined;
+  actualOut: number;
+  quoteUsd: number;
+  entryCostUsd?: number | null;
+  strategy?: string;
+  transfers: TransferLike[];
+  account: string;
+  quoteSymbol: string;
+  quoteContract: string;
+  baseSymbol: string;
+  baseContract: string;
+  snap: LeefSnapshot;
+}): RecoveredFillPnl {
+  const action = opts.action;
+  if (action === "buy" || action === "rebalance" || action == null) return NO_RECOVERED_PNL;
+
+  if (action === "sell") {
+    const entryCostUsd = Number(opts.entryCostUsd);
+    if (!(opts.quoteUsd > 0) || !(opts.actualOut > 0) || !Number.isFinite(entryCostUsd) || !(entryCostUsd > 0)) {
+      return NO_RECOVERED_PNL;
+    }
+    return {
+      ...NO_RECOVERED_PNL,
+      book: true,
+      pnlUsd: opts.actualOut * opts.quoteUsd - entryCostUsd,
+    };
+  }
+
+  if (action === "arb") {
+    if (!(opts.quoteUsd > 0)) return NO_RECOVERED_PNL;
+    const qSym = opts.quoteSymbol.toUpperCase();
+    let quoteDelta = 0;
+    let platformFeeUsd = 0;
+    for (const t of opts.transfers) {
+      const amt = Number(t.amount) || 0;
+      if (!(amt > 0)) continue;
+      const isPlatFee =
+        t.from === opts.account &&
+        t.to === PLATFORM_FEE_ACCOUNT &&
+        /platform fee/i.test(t.memo || "");
+      if (isPlatFee && t.symbol.toUpperCase() === qSym) platformFeeUsd += amt * opts.quoteUsd;
+      if (t.contract === opts.quoteContract && t.symbol.toUpperCase() === qSym) {
+        if (t.to === opts.account) quoteDelta += amt;
+        if (t.from === opts.account) quoteDelta -= amt;
+      }
+    }
+    const notionalUsd = Math.abs(quoteDelta) > 0 ? Math.abs(quoteDelta) * opts.quoteUsd : 0;
+    return {
+      book: true,
+      pnlUsd: quoteDelta * opts.quoteUsd,
+      volumeUsd: 0,
+      echoCostUsd: 0,
+      lpFeesUsd: notionalUsd * 0.003,
+      platformFeeUsd,
+    };
+  }
+
+  if (action === "swap") {
+    if (opts.strategy !== "volume") return NO_RECOVERED_PNL;
+    const settled = settleRecoveredPnl({
+      transfers: opts.transfers,
+      account: opts.account,
+      quoteSymbol: opts.quoteSymbol,
+      quoteContract: opts.quoteContract,
+      baseSymbol: opts.baseSymbol,
+      baseContract: opts.baseContract,
+      snap: opts.snap,
+      isVolume: true,
+    });
+    return { book: true, ...settled };
+  }
+
+  return NO_RECOVERED_PNL;
+}

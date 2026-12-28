@@ -32,6 +32,7 @@ import { WAX_HIGH_ACTIVITY_RISK, WAX_MICRO_ACTIVE_RISK } from "@/lib/leef/risk-p
 import { buildDipDcaPreset, buildFarmBoostPreviewFromSnapshot, buildFeeAwareGridPreset, findSnapshotPool, livePoolFeePct, type FarmBoostPreview } from "@/lib/leef/presets";
 import { positionMarkUsd } from "@/lib/leef/risk-usd";
 import { usdPriceOf } from "@/lib/leef/cost-model";
+import { recoveredFillPnlUsd } from "@/lib/leef/arb-guard";
 import { fmtNum, fmtUsd } from "@/lib/leef/format";
 import type { LeefSnapshot } from "@/lib/leef/types";
 import { hasSecret } from "@/lib/wallet/secret";
@@ -229,9 +230,38 @@ export function BotDesk({ snap }: { snap: LeefSnapshot }) {
           return;
         }
         actualOut = assessment.actualOut;
+        const entryCostUsd = botState.position?.entryCostUsd ?? null;
         // Zustand persist writes the changed position and its txid marker in
         // one state update. The marker makes a retry after reload idempotent.
         botState.applyRecoveredExecution(unresolvedTxid, assessment.nextPosition);
+        const qMeta = metaOf(b.quote || "WAX", snap);
+        const bMeta = metaOf(b.base || "LEEF", snap);
+        if (qMeta && bMeta) {
+          const recSettle = recoveredFillPnlUsd({
+            action: entry.action,
+            actualOut,
+            quoteUsd: usdPriceOf(qMeta.symbol, snap),
+            entryCostUsd,
+            strategy: b.strategy,
+            transfers: result.transfers,
+            account,
+            quoteSymbol: qMeta.symbol,
+            quoteContract: qMeta.contract,
+            baseSymbol: bMeta.symbol,
+            baseContract: bMeta.contract,
+            snap,
+          });
+          if (recSettle.book) {
+            const eqNow = botState.stats.equity[botState.stats.equity.length - 1]?.usd ?? botState.stats.startEquityUsd;
+            botState.recordResult(recSettle.pnlUsd, eqNow + recSettle.pnlUsd, "live", {
+              lpFeesUsd: recSettle.lpFeesUsd,
+              platformFeeUsd: recSettle.platformFeeUsd,
+            });
+            if (b.strategy === "volume" && recSettle.volumeUsd > 0) {
+              botState.recordVolume(recSettle.volumeUsd, recSettle.echoCostUsd);
+            }
+          }
+        }
       }
 
       // Always settle through the journal transaction: it also collapses

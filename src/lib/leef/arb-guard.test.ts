@@ -3,6 +3,7 @@ import {
   extractPoolIdsFromLegs,
   HIGH_FEE_MIN_GROSS_PCT,
   MIN_PROFIT_ARB_NET_PCT,
+  recoveredFillPnlUsd,
   settleRecoveredPnl,
   validateArbQuote,
 } from "./arb-guard";
@@ -186,6 +187,63 @@ describe("arb-guard profitability guardrails", () => {
       makePool(1015, 200_000, 4_340_000_000, 10_000),
     ]);
     expect(findArb(snap, 10, 0, false)).toBeNull();
+  });
+
+  it("books a recovered sell against the saved entry cost, not swap mark-to-market", () => {
+    // Position was opened at ~100 WAX. The book later halved, and the sell
+    // recovered 50 WAX. Current marks make that swap look flat.
+    const snap = makeSnap([makePool(217, 200_000, 8_800_000_000, 3000)]);
+    const sellTransfers = [
+      { contract: LEEF_CONTRACT, from: "trader1.wam", to: "swap.alcor", quantity: "2200000.0000 LEEF", amount: 2_200_000, symbol: "LEEF", memo: "swapexactin#217#..." },
+      { contract: WAX_CONTRACT, from: "swap.alcor", to: "trader1.wam", quantity: "50.00000000 WAX", amount: 50, symbol: "WAX", memo: "Swap tokenOut" },
+    ];
+    const marked = settleRecoveredPnl({
+      account: "trader1.wam",
+      quoteSymbol: "WAX",
+      quoteContract: WAX_CONTRACT,
+      baseSymbol: "LEEF",
+      baseContract: LEEF_CONTRACT,
+      snap,
+      isVolume: false,
+      transfers: sellTransfers,
+    });
+    expect(Math.abs(marked.pnlUsd)).toBeLessThan(0.01);
+
+    const recovered = recoveredFillPnlUsd({
+      action: "sell",
+      actualOut: 50,
+      quoteUsd: snap.waxUsd,
+      entryCostUsd: 100 * snap.waxUsd,
+      strategy: "auto",
+      transfers: sellTransfers,
+      account: "trader1.wam",
+      quoteSymbol: "WAX",
+      quoteContract: WAX_CONTRACT,
+      baseSymbol: "LEEF",
+      baseContract: LEEF_CONTRACT,
+      snap,
+    });
+    expect(recovered.book).toBe(true);
+    expect(recovered.pnlUsd).toBeCloseTo(50 * snap.waxUsd - 100 * snap.waxUsd, 8);
+
+    const buy = recoveredFillPnlUsd({
+      action: "buy",
+      actualOut: 2_200_000,
+      quoteUsd: snap.waxUsd,
+      entryCostUsd: null,
+      strategy: "auto",
+      transfers: [
+        { contract: WAX_CONTRACT, from: "trader1.wam", to: "swap.alcor", quantity: "100.00000000 WAX", amount: 100, symbol: "WAX", memo: "swapexactin#217#..." },
+        { contract: LEEF_CONTRACT, from: "swap.alcor", to: "trader1.wam", quantity: "2200000.0000 LEEF", amount: 2_200_000, symbol: "LEEF", memo: "Swap tokenOut" },
+      ],
+      account: "trader1.wam",
+      quoteSymbol: "WAX",
+      quoteContract: WAX_CONTRACT,
+      baseSymbol: "LEEF",
+      baseContract: LEEF_CONTRACT,
+      snap,
+    });
+    expect(buy.book).toBe(false);
   });
 
   it("books realized P&L, echo cost, and platform fee from slow-indexed recovery transfers", () => {

@@ -15,7 +15,7 @@ import { isEconomicFailureReason } from "@/lib/wallet/trade-error";
 import { rejectionKey, RETRY_STORM_LIMIT } from "@/lib/leef/retry-storm";
 import { verifyGrowthExact } from "@/lib/leef/growth-engine";
 import { exactEntryVerdict, exactSwapVerdict } from "@/lib/leef/exact-gate";
-import { MIN_PROFIT_ARB_NET_PCT, settleRecoveredPnl, validateArbQuote } from "@/lib/leef/arb-guard";
+import { MIN_PROFIT_ARB_NET_PCT, recoveredFillPnlUsd, validateArbQuote } from "@/lib/leef/arb-guard";
 import { exceedsMaxPositionUsd, usdToTokenBounds } from "@/lib/leef/risk-usd";
 import { lastSnapshotTimings } from "@/lib/leef/snapshot";
 import {
@@ -817,14 +817,20 @@ function pollUnknown(txid: string, context: UnknownRecoveryContext): void {
           return;
         }
         actualOut = assessment.actualOut;
+        // Capture the open position's cost basis before recovery clears it.
+        const entryCostUsd = bot.position?.entryCostUsd ?? null;
         bot.applyRecoveredExecution(txid, assessment.nextPosition);
-        // Book realized P&L + volume/echo cost from confirmed on-chain transfers
-        // so the daily loss breaker, 3-loss auto-stop, and echo budget stay accurate.
+        // Book realized P&L with the same rules as a confirmed fill so the
+        // daily loss breaker, 3-loss auto-stop, and echo budget stay accurate.
         const qMeta = metaOf(context.quote, context.snapshot);
         const bMeta = metaOf(context.base, context.snapshot);
         if (qMeta && bMeta) {
-          const isVol = context.strategy === "volume";
-          const recSettle = settleRecoveredPnl({
+          const recSettle = recoveredFillPnlUsd({
+            action: entry.action,
+            actualOut,
+            quoteUsd: usdPriceOf(qMeta.symbol, context.snapshot),
+            entryCostUsd,
+            strategy: context.strategy,
             transfers: rec.transfers,
             account: context.account,
             quoteSymbol: qMeta.symbol,
@@ -832,15 +838,16 @@ function pollUnknown(txid: string, context: UnknownRecoveryContext): void {
             baseSymbol: bMeta.symbol,
             baseContract: bMeta.contract,
             snap: context.snapshot,
-            isVolume: isVol,
           });
-          const eqNow = bot.stats.equity[bot.stats.equity.length - 1]?.usd ?? bot.stats.startEquityUsd;
-          bot.recordResult(recSettle.pnlUsd, eqNow + recSettle.pnlUsd, "live", {
-            lpFeesUsd: recSettle.lpFeesUsd,
-            platformFeeUsd: recSettle.platformFeeUsd,
-          });
-          if (isVol && recSettle.volumeUsd > 0) {
-            bot.recordVolume(recSettle.volumeUsd, recSettle.echoCostUsd);
+          if (recSettle.book) {
+            const eqNow = bot.stats.equity[bot.stats.equity.length - 1]?.usd ?? bot.stats.startEquityUsd;
+            bot.recordResult(recSettle.pnlUsd, eqNow + recSettle.pnlUsd, "live", {
+              lpFeesUsd: recSettle.lpFeesUsd,
+              platformFeeUsd: recSettle.platformFeeUsd,
+            });
+            if (context.strategy === "volume" && recSettle.volumeUsd > 0) {
+              bot.recordVolume(recSettle.volumeUsd, recSettle.echoCostUsd);
+            }
           }
         }
       }

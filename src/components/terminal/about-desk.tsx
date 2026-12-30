@@ -29,7 +29,7 @@ export function AboutDesk() {
       <p className="text-muted-foreground">
         Platform <A href={LINKS.platform}>leef-trader.vercel.app</A> · Bot <A href={LINKS.bot}>t.me/LEEF_Trader_Bot</A> ·
         Community <A href={LINKS.community}>t.me/leefmaincorp</A> · <A href={LINKS.leef}>leeftoken.io</A> ·
-        Full text <A href={LINKS.explainer}>docs/EXPLAINER.md</A>. Checked against WAX mainnet on 23 Oct 2026.
+        Full text <A href={LINKS.explainer}>docs/EXPLAINER.md</A> · <a href={`${import.meta.env.BASE_URL}rewards`} className="text-leef underline underline-offset-2">SAT trading rewards</a>. Checked against WAX mainnet on 23 Oct 2026.
       </p>
       {BLOCKS.slice(0, 3).map((b) => <Block key={b.heading} b={b} />)}
       <section className="space-y-1">

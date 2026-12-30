@@ -6,6 +6,8 @@ import { TelegramMiniApp } from "./components/TelegramMiniApp";
 import Index from "./pages/Index";
 import NotFound from "./pages/NotFound";
 
+const RewardsPage = lazy(() => import("./pages/Rewards"));
+
 // NIP-19 pages pull in the whole Nostr stack (nostr-tools, @nostrify,
 // relay pool). Both are lazy so the terminal route never downloads them.
 const NostrShell = lazy(() => import("./components/NostrShell"));
@@ -21,6 +23,14 @@ export function AppRouter() {
       <TelegramMiniApp />
       <Routes>
         <Route path="/" element={<Index />} />
+        <Route
+          path="/rewards"
+          element={
+            <Suspense fallback={null}>
+              <RewardsPage />
+            </Suspense>
+          }
+        />
         {/* NIP-19 route for npub1, note1, naddr1, nevent1, nprofile1 */}
         <Route
           path="/:nip19"
